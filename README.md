@@ -3,8 +3,13 @@
 Given a genome and a matching GFF3 (or GTF) annotation, `gff-stats` extracts the coding
 sequence (CDS) of every transcript and computes composition statistics on it: GC content
 of the whole CDS, of each codon position (GC1, GC2, GC3) and of four-fold degenerate
-sites (GC4), plus GC and AT skews. It can also write the CDS, or their translations, as
-FASTA (the same sequences as `gffread -x` / `-y`).
+sites (GC4), plus GC and AT skews.
+
+- `stat`: one row per transcript (or per CDS line), with its gene and whether it is the
+  gene's representative isoform.
+- `summary`: the same statistics pooled per chromosome or in windows along each
+  chromosome, one isoform per gene, alongside the genomic GC of each window.
+- `seq`: CDS or proteins as FASTA, optionally one intact isoform per gene (`--longest`).
 
 The GFF is read once and the FASTA is streamed once, so a 430 Mb genome with 23,000
 transcripts takes about half a second. Both inputs may be gzipped or bgzipped.
@@ -31,6 +36,9 @@ gff-stats stat -s --longest -g annotation.gff3 -f genome.fa -o genes.tsv
 gff-stats seq -s -p --longest -g annotation.gff3 -f genome.fa -o proteins.fa
 # spliced CDS as FASTA
 gff-stats seq -s -g annotation.gff3 -f genome.fa -o cds.fa
+# per-chromosome and 100 kb window summaries
+gff-stats summary -g annotation.gff3 -f genome.fa -o per_chromosome.tsv
+gff-stats summary -w 100k -g annotation.gff3 -f genome.fa -o windows.tsv
 ```
 
 ```
@@ -116,14 +124,43 @@ codons). Skews are (G−C)/(G+C) and (A−T)/(A+T).
 
 The first 16 columns are in the same order as in earlier versions.
 
-## GC3 in windows
-
-`calculate_GC3_per_window.py` averages GC3 (weighted by CDS length) in non-overlapping
-windows and per chromosome, from a `stat -s` table and a FASTA index:
+## Per-sequence and window summaries (`summary`)
 
 ```bash
-python3 calculate_GC3_per_window.py -i genome.fa.fai -s stats.tsv -w 100000 -o prefix
+gff-stats summary -g annotation.gff3 -f genome.fa -o per_chromosome.tsv
+gff-stats summary -w 100k -g annotation.gff3 -f genome.fa -o windows_100kb.tsv
 ```
+
+`summary` pools CDS composition over each sequence, or over non-overlapping windows
+along it (`-w`, with `k`/`M` suffixes). Each gene contributes one isoform, the one
+`--longest` keeps, so genes with many isoforms are not counted several times. Counts
+are pooled over sites: every CDS base is counted in the window that contains its
+genomic coordinate (codon positions by the position of that base), so a gene that
+crosses a window boundary contributes to both windows and nothing is dropped. GC3 of
+a window is therefore the GC fraction of all third codon positions that lie in it,
+which equals the per-gene GC3 averaged with weights equal to each gene's number of
+codons. Every FASTA record gets rows, including sequences without genes (a W
+chromosome, say), and windows without CDS have `NA` statistics, so the table can be
+plotted along chromosomes directly.
+
+| column | meaning |
+|---|---|
+| `seqid`, `start`, `end` | sequence and window (1-based, inclusive; the whole sequence without `-w`) |
+| `seq_len` | length of the sequence |
+| `rel_pos` | window midpoint as a fraction of the sequence length |
+| `acgt_bp`, `genome_gc` | A/C/G/T bases in the window and their GC fraction (all sequence, not just CDS) |
+| `n_genes` | genes with CDS bases in the window (a gene spanning two windows counts in both) |
+| `cds_bp` | CDS bases in the window |
+| `gc_per`, `gc1_per`, `gc2_per`, `gc3_per` | GC of all CDS bases and of codon positions 1-3 |
+| `four_fold_deg_gc_per`, `n_four_fold` | GC4 and the number of four-fold sites (`six_fold_*` with `-d sixfold`) |
+| `gc3_skew`, `at3_skew` | (G−C)/(G+C) and (A−T)/(A+T) at third positions |
+
+This replaces `calculate_GC3_per_window.py` (removed; it is in the git history), which
+gave different numbers. It averaged per-transcript GC3 weighted by each transcript's
+genomic span (introns included, reported as `cds_length`), over all isoforms, and only
+counted transcripts lying entirely within one window. On the *Vanessa cardui* Ensembl
+annotation its per-chromosome GC3 was on average 0.059 higher (at most 0.098) than the
+site-pooled value, mostly because of the span weighting.
 
 ## Changes in 0.3.0
 
@@ -150,5 +187,6 @@ The command line also changed:
   mode: `>transcript_id_cdsN ...`, numbered 5' to 3'), so the first word is a unique ID.
 - `attr_id` is the transcript ID in both modes, and ten columns were appended to the
   table, including `gene_id` and `longest`.
-- New `--longest` option (one isoform per gene).
+- New `--longest` option (one isoform per gene) and `summary` command (per-sequence and
+  window summaries, replacing `calculate_GC3_per_window.py`).
 - The column `gc3_sker` was renamed `gc3_skew`.

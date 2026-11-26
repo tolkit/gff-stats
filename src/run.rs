@@ -66,13 +66,14 @@ struct Ordered<'w, W> {
     err: Option<anyhow::Error>,
 }
 
-/// Stream `fasta`; for each record that carries transcripts, call `work` with the
-/// sequence name, the sequence and its transcript indices, and write what it
-/// appends to the buffer, in FASTA order.
-fn process<R, W, F>(
+/// Stream `fasta`; for each record that carries transcripts (or every record, with
+/// `all_records`), call `work` with the sequence name, the sequence and its
+/// transcript indices, and write what it appends to the buffer, in FASTA order.
+pub(crate) fn process<R, W, F>(
     ann: &Annotation,
     fasta: R,
     threads: usize,
+    all_records: bool,
     out: &mut W,
     work: F,
 ) -> Result<Summary>
@@ -102,8 +103,8 @@ where
             .for_each(|(i, rec)| {
                 let mut buf = Vec::new();
                 match rec {
-                    Ok(rec) => {
-                        if let Some(s) = ann.seqid_index(&rec.id) {
+                    Ok(rec) => match ann.seqid_index(&rec.id) {
+                        Some(s) => {
                             if seen[s as usize].swap(true, Relaxed) {
                                 duplicates.fetch_add(1, Relaxed);
                             } else {
@@ -115,7 +116,9 @@ where
                                 );
                             }
                         }
-                    }
+                        None if all_records => work(&rec.id, &rec.seq, &[], &mut buf),
+                        None => {}
+                    },
                     Err(e) => {
                         let mut st = state.lock().unwrap();
                         st.err.get_or_insert(e.context("reading FASTA"));
@@ -303,60 +306,67 @@ where
 {
     out.write_all(stat_header(opts.degeneracy).as_bytes())?;
     let tally = Tally::default();
-    let summary = process(ann, fasta, opts.threads, out, |seqid, contig, tids, buf| {
-        let mut cds = Vec::new();
-        let (keep, genes, overrides) = select_longest(ann, contig, tids, &mut cds);
-        let (mut done, mut rows, mut oob, mut nm3, mut stops) = (0, 0, 0, 0, 0);
-        for (k, &ti) in tids.iter().enumerate() {
-            let t = &ann.transcripts[ti as usize];
-            if !t.fits(contig.len()) {
-                oob += 1;
-                continue;
-            }
-            if opts.longest && !keep[k] {
-                continue;
-            }
-            done += 1;
-            let mut row = Row {
-                seqid,
-                t,
-                gene: &ann.genes[t.gene as usize],
-                start: t.start(),
-                end: t.end(),
-                n_cds: t.segments.len(),
-                longest: keep[k],
-            };
-            if opts.spliced {
-                t.splice_into(contig, &mut cds);
-                let s = CdsStats::compute(&cds, t.five_prime_phase());
-                nm3 += (s.trailing != 0) as usize;
-                stops += (s.internal_stops > 0) as usize;
-                stat_row(buf, &row, &s, opts.degeneracy);
-                rows += 1;
-            } else {
-                let mut any_stop = false;
-                row.n_cds = 1;
-                for seg in t.segments_5to3() {
-                    cds.clear();
-                    seg.extract_into(contig, t.strand, &mut cds);
-                    let s = CdsStats::compute(&cds, seg.phase.unwrap_or(0) as usize);
-                    any_stop |= s.internal_stops > 0;
-                    row.start = seg.start;
-                    row.end = seg.end;
+    let summary = process(
+        ann,
+        fasta,
+        opts.threads,
+        false,
+        out,
+        |seqid, contig, tids, buf| {
+            let mut cds = Vec::new();
+            let (keep, genes, overrides) = select_longest(ann, contig, tids, &mut cds);
+            let (mut done, mut rows, mut oob, mut nm3, mut stops) = (0, 0, 0, 0, 0);
+            for (k, &ti) in tids.iter().enumerate() {
+                let t = &ann.transcripts[ti as usize];
+                if !t.fits(contig.len()) {
+                    oob += 1;
+                    continue;
+                }
+                if opts.longest && !keep[k] {
+                    continue;
+                }
+                done += 1;
+                let mut row = Row {
+                    seqid,
+                    t,
+                    gene: &ann.genes[t.gene as usize],
+                    start: t.start(),
+                    end: t.end(),
+                    n_cds: t.segments.len(),
+                    longest: keep[k],
+                };
+                if opts.spliced {
+                    t.splice_into(contig, &mut cds);
+                    let s = CdsStats::compute(&cds, t.five_prime_phase());
+                    nm3 += (s.trailing != 0) as usize;
+                    stops += (s.internal_stops > 0) as usize;
                     stat_row(buf, &row, &s, opts.degeneracy);
                     rows += 1;
+                } else {
+                    let mut any_stop = false;
+                    row.n_cds = 1;
+                    for seg in t.segments_5to3() {
+                        cds.clear();
+                        seg.extract_into(contig, t.strand, &mut cds);
+                        let s = CdsStats::compute(&cds, seg.phase.unwrap_or(0) as usize);
+                        any_stop |= s.internal_stops > 0;
+                        row.start = seg.start;
+                        row.end = seg.end;
+                        stat_row(buf, &row, &s, opts.degeneracy);
+                        rows += 1;
+                    }
+                    stops += any_stop as usize;
                 }
-                stops += any_stop as usize;
             }
-        }
-        Tally::add(&tally.transcripts, done);
-        Tally::add(&tally.records, rows);
-        Tally::add(&tally.out_of_bounds, oob);
-        Tally::add(&tally.not_mod3, nm3);
-        Tally::add(&tally.internal_stops, stops);
-        Tally::add(&tally.genes, genes);
-        Tally::add(&tally.longest_overrides, overrides);
-    })?;
+            Tally::add(&tally.transcripts, done);
+            Tally::add(&tally.records, rows);
+            Tally::add(&tally.out_of_bounds, oob);
+            Tally::add(&tally.not_mod3, nm3);
+            Tally::add(&tally.internal_stops, stops);
+            Tally::add(&tally.genes, genes);
+            Tally::add(&tally.longest_overrides, overrides);
+        },
+    )?;
     Ok(finish(summary, tally))
 }
 
@@ -430,63 +440,70 @@ where
     W: Write + Send,
 {
     let tally = Tally::default();
-    let summary = process(ann, fasta, opts.threads, out, |seqid, contig, tids, buf| {
-        let mut cds = Vec::new();
-        let keep = if opts.longest {
-            let (keep, genes, overrides) = select_longest(ann, contig, tids, &mut cds);
-            Tally::add(&tally.genes, genes);
-            Tally::add(&tally.longest_overrides, overrides);
-            keep
-        } else {
-            vec![true; tids.len()]
-        };
-        let (mut done, mut recs, mut oob, mut nm3, mut stops) = (0, 0, 0, 0, 0);
-        for (k, &ti) in tids.iter().enumerate() {
-            let t = &ann.transcripts[ti as usize];
-            if !t.fits(contig.len()) {
-                oob += 1;
-                continue;
-            }
-            if !keep[k] {
-                continue;
-            }
-            done += 1;
-            let gene = &ann.genes[t.gene as usize];
-            if opts.spliced {
-                t.splice_into(contig, &mut cds);
-                let phase = t.five_prime_phase();
-                nm3 += ((cds.len().saturating_sub(phase)) % 3 != 0) as usize;
-                fasta_header(buf, &t.id, None, gene, seqid, t.start(), t.end(), t.strand);
-                stops += fasta_body(buf, &cds, phase, opts.protein) as usize;
-                recs += 1;
+    let summary = process(
+        ann,
+        fasta,
+        opts.threads,
+        false,
+        out,
+        |seqid, contig, tids, buf| {
+            let mut cds = Vec::new();
+            let keep = if opts.longest {
+                let (keep, genes, overrides) = select_longest(ann, contig, tids, &mut cds);
+                Tally::add(&tally.genes, genes);
+                Tally::add(&tally.longest_overrides, overrides);
+                keep
             } else {
-                let mut any_stop = false;
-                for (k, seg) in t.segments_5to3().enumerate() {
-                    cds.clear();
-                    seg.extract_into(contig, t.strand, &mut cds);
-                    fasta_header(
-                        buf,
-                        &t.id,
-                        Some(k + 1),
-                        gene,
-                        seqid,
-                        seg.start,
-                        seg.end,
-                        t.strand,
-                    );
-                    any_stop |=
-                        fasta_body(buf, &cds, seg.phase.unwrap_or(0) as usize, opts.protein);
-                    recs += 1;
+                vec![true; tids.len()]
+            };
+            let (mut done, mut recs, mut oob, mut nm3, mut stops) = (0, 0, 0, 0, 0);
+            for (k, &ti) in tids.iter().enumerate() {
+                let t = &ann.transcripts[ti as usize];
+                if !t.fits(contig.len()) {
+                    oob += 1;
+                    continue;
                 }
-                stops += any_stop as usize;
+                if !keep[k] {
+                    continue;
+                }
+                done += 1;
+                let gene = &ann.genes[t.gene as usize];
+                if opts.spliced {
+                    t.splice_into(contig, &mut cds);
+                    let phase = t.five_prime_phase();
+                    nm3 += ((cds.len().saturating_sub(phase)) % 3 != 0) as usize;
+                    fasta_header(buf, &t.id, None, gene, seqid, t.start(), t.end(), t.strand);
+                    stops += fasta_body(buf, &cds, phase, opts.protein) as usize;
+                    recs += 1;
+                } else {
+                    let mut any_stop = false;
+                    for (k, seg) in t.segments_5to3().enumerate() {
+                        cds.clear();
+                        seg.extract_into(contig, t.strand, &mut cds);
+                        fasta_header(
+                            buf,
+                            &t.id,
+                            Some(k + 1),
+                            gene,
+                            seqid,
+                            seg.start,
+                            seg.end,
+                            t.strand,
+                        );
+                        any_stop |=
+                            fasta_body(buf, &cds, seg.phase.unwrap_or(0) as usize, opts.protein);
+                        recs += 1;
+                    }
+                    stops += any_stop as usize;
+                }
             }
-        }
-        Tally::add(&tally.transcripts, done);
-        Tally::add(&tally.records, recs);
-        Tally::add(&tally.out_of_bounds, oob);
-        Tally::add(&tally.not_mod3, nm3);
-        Tally::add(&tally.internal_stops, stops);
-    })?;
+            Tally::add(&tally.transcripts, done);
+            Tally::add(&tally.records, recs);
+            Tally::add(&tally.out_of_bounds, oob);
+            Tally::add(&tally.not_mod3, nm3);
+            Tally::add(&tally.internal_stops, stops);
+        },
+    )?;
     Ok(finish(summary, tally))
 }
 

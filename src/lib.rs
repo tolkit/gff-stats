@@ -16,5 +16,7 @@ pub mod io;
 pub mod run;
 /// Composition statistics.
 pub mod stats;
+/// Per-sequence and per-window summaries.
+pub mod summary;
 
 pub use stats::Degeneracy;

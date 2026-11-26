@@ -29,9 +29,43 @@ impl Composition {
 
     pub fn of(seq: &[u8]) -> Self {
         let mut c = Self::default();
-        for &b in seq {
-            c.add(b);
+        if seq.len() < 4096 {
+            for &b in seq {
+                c.add(b);
+            }
+            return c;
         }
+        // Long sequences (whole windows or chromosomes): case-folded comparisons
+        // into byte-wide lane counters, which the compiler vectorises; lanes are
+        // flushed every 255 blocks before they can overflow. A table lookup per
+        // byte is several times slower, especially on soft-masked genomes whose
+        // long runs of one byte serialise the counter updates.
+        const W: usize = 32;
+        let (blocks, rest) = seq.as_chunks::<W>();
+        let mut tot = [0u64; 4];
+        for group in blocks.chunks(255) {
+            let mut acc = [[0u8; W]; 4];
+            for blk in group {
+                for k in 0..W {
+                    let b = blk[k] | 0x20;
+                    acc[0][k] += (b == b'a') as u8;
+                    acc[1][k] += (b == b'c') as u8;
+                    acc[2][k] += (b == b'g') as u8;
+                    acc[3][k] += ((b == b't') | (b == b'u')) as u8;
+                }
+            }
+            for (t, lanes) in tot.iter_mut().zip(&acc) {
+                *t += lanes.iter().map(|&x| x as u64).sum::<u64>();
+            }
+        }
+        for &b in rest {
+            let i = BASE[b as usize] as usize;
+            if i < 4 {
+                tot[i] += 1;
+            }
+        }
+        let acgt: u64 = tot.iter().sum();
+        c.0 = [tot[0], tot[1], tot[2], tot[3], seq.len() as u64 - acgt];
         c
     }
 
@@ -262,6 +296,22 @@ mod tests {
         let s = CdsStats::compute(b"AT", 5);
         assert_eq!(s.n_codons, 0);
         assert_eq!(s.whole().acgt(), 2);
+    }
+
+    #[test]
+    fn long_and_short_counting_agree() {
+        let seq: Vec<u8> = (0..100_003u32)
+            .map(|i| b"ACGTacgtNnRY-"[(i.wrapping_mul(2654435761) >> 7) as usize % 13])
+            .collect();
+        let mut slow = Composition::default();
+        for &b in &seq {
+            slow.add(b);
+        }
+        assert_eq!(Composition::of(&seq), slow);
+        assert_eq!(
+            Composition::of(&seq[..17]).acgt() + Composition::of(&seq[..17]).other(),
+            17
+        );
     }
 
     #[test]

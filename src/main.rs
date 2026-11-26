@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use gff_stats::run::{self, SeqOptions, StatOptions, Summary};
+use gff_stats::summary::{self, SummaryOptions};
 use gff_stats::{gff, io, Degeneracy};
 
 /// Extract CDS regions defined in a GFF3/GTF file from a reference FASTA and
@@ -22,19 +23,34 @@ enum Cmd {
     Stat {
         #[command(flatten)]
         common: Common,
-        /// Codons used for the degenerate-site (GC4) columns: the 32 four-fold
-        /// codons, or those plus the two-fold codons of six-fold amino acids
-        /// (Leu, Ser, Arg).
-        #[arg(short, long, value_enum, default_value_t = Deg::Fourfold)]
-        degeneracy: Deg,
+        #[command(flatten)]
+        select: Select,
+        #[command(flatten)]
+        deg: DegArg,
     },
     /// Extract CDS regions as FASTA (nucleotide or protein).
     Seq {
         #[command(flatten)]
         common: Common,
+        #[command(flatten)]
+        select: Select,
         /// Translate (standard code, in the annotated frame; a terminal stop is removed).
         #[arg(short, long)]
         protein: bool,
+    },
+    /// Summarise CDS composition per sequence, or in windows along each sequence (TSV).
+    ///
+    /// Each gene contributes the isoform --longest would keep. Every CDS base is
+    /// counted in the window containing it, and sequences without genes get rows too.
+    Summary {
+        #[command(flatten)]
+        common: Common,
+        /// Window size in bases (suffixes k, M allowed, e.g. 100k); one row per
+        /// sequence if not given.
+        #[arg(short, long, value_parser = parse_size)]
+        window: Option<usize>,
+        #[command(flatten)]
+        deg: DegArg,
     },
 }
 
@@ -46,13 +62,6 @@ struct Common {
     /// Reference FASTA (plain, gzipped or bgzipped).
     #[arg(short, long)]
     fasta: PathBuf,
-    /// Join the CDS lines of each transcript (spliced CDS) instead of treating each CDS line separately.
-    #[arg(short, long)]
-    spliced: bool,
-    /// Keep one isoform per gene: the longest CDS among isoforms with no internal
-    /// stop codons and a whole number of codons (the longest overall if none qualifies).
-    #[arg(short, long)]
-    longest: bool,
     /// Output file [default: stdout].
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -62,6 +71,45 @@ struct Common {
     /// Do not print progress and the summary to stderr.
     #[arg(short, long)]
     quiet: bool,
+}
+
+#[derive(Args)]
+struct Select {
+    /// Join the CDS lines of each transcript (spliced CDS) instead of treating each CDS line separately.
+    #[arg(short, long)]
+    spliced: bool,
+    /// Keep one isoform per gene: the longest CDS among isoforms with no internal
+    /// stop codons and a whole number of codons (the longest overall if none qualifies).
+    #[arg(short, long)]
+    longest: bool,
+}
+
+#[derive(Args)]
+struct DegArg {
+    /// Codons used for the degenerate-site (GC4) columns: the 32 four-fold
+    /// codons, or those plus the two-fold codons of six-fold amino acids
+    /// (Leu, Ser, Arg).
+    #[arg(short, long, value_enum, default_value_t = Deg::Fourfold)]
+    degeneracy: Deg,
+}
+
+/// Parse a size such as `5000`, `100k` or `1.5M`.
+fn parse_size(s: &str) -> std::result::Result<usize, String> {
+    let t = s.trim();
+    let (num, mult) = match t.char_indices().last() {
+        Some((i, 'k' | 'K')) => (&t[..i], 1e3),
+        Some((i, 'm' | 'M')) => (&t[..i], 1e6),
+        Some((i, 'g' | 'G')) => (&t[..i], 1e9),
+        _ => (t, 1.0),
+    };
+    let v: f64 = num
+        .parse()
+        .map_err(|_| format!("'{s}' is not a size like 100000, 100k or 1M"))?;
+    let bp = (v * mult).round();
+    if bp.is_nan() || bp < 1.0 {
+        return Err(format!("'{s}': size must be at least 1"));
+    }
+    Ok(bp as usize)
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -122,8 +170,7 @@ fn load(c: &Common) -> Result<gff::Annotation> {
     Ok(ann)
 }
 
-fn report(s: &Summary, c: &Common, what: &str, t: Instant) {
-    let spliced = c.spliced;
+fn report(s: &Summary, spliced: bool, longest: bool, what: &str, t: Instant) {
     eprintln!(
         "[+]\tWrote {} {} for {} transcripts ({:.2}s)",
         s.records,
@@ -131,7 +178,7 @@ fn report(s: &Summary, c: &Common, what: &str, t: Instant) {
         s.transcripts,
         t.elapsed().as_secs_f64()
     );
-    if c.longest && s.longest_overrides > 0 {
+    if longest && s.longest_overrides > 0 {
         eprintln!(
             "[+]\t--longest: in {} of {} genes the longest isoform has internal stops or a partial codon; a shorter intact one was kept",
             s.longest_overrides, s.genes
@@ -208,38 +255,80 @@ fn real_main() -> Result<()> {
     let cli = Cli::parse();
     let t = Instant::now();
     match cli.cmd {
-        Cmd::Stat { common, degeneracy } => {
+        Cmd::Stat {
+            common,
+            select,
+            deg,
+        } => {
             let ann = load(&common)?;
             let fasta = io::open(&common.fasta)?;
             let mut out = io::create(common.output.as_deref())?;
             let opts = StatOptions {
-                spliced: common.spliced,
-                degeneracy: degeneracy.into(),
-                longest: common.longest,
+                spliced: select.spliced,
+                degeneracy: deg.degeneracy.into(),
+                longest: select.longest,
                 threads: common.threads,
             };
             let s = run::stat(&ann, fasta, &opts, &mut out)?;
             if !common.quiet {
-                report(&s, &common, "rows", t);
+                report(&s, select.spliced, select.longest, "rows", t);
             }
             check_matched(&ann, &s)?;
         }
-        Cmd::Seq { common, protein } => {
+        Cmd::Seq {
+            common,
+            select,
+            protein,
+        } => {
             let ann = load(&common)?;
             let fasta = io::open(&common.fasta)?;
             let mut out = io::create(common.output.as_deref())?;
             let opts = SeqOptions {
-                spliced: common.spliced,
+                spliced: select.spliced,
                 protein,
-                longest: common.longest,
+                longest: select.longest,
                 threads: common.threads,
             };
             let s = run::seq(&ann, fasta, &opts, &mut out)?;
             if !common.quiet {
-                report(&s, &common, "records", t);
+                report(&s, select.spliced, select.longest, "records", t);
+            }
+            check_matched(&ann, &s)?;
+        }
+        Cmd::Summary {
+            common,
+            window,
+            deg,
+        } => {
+            let ann = load(&common)?;
+            let fasta = io::open(&common.fasta)?;
+            let mut out = io::create(common.output.as_deref())?;
+            let opts = SummaryOptions {
+                window,
+                degeneracy: deg.degeneracy.into(),
+                threads: common.threads,
+            };
+            let s = summary::summary(&ann, fasta, &opts, &mut out)?;
+            if !common.quiet {
+                report(&s, false, true, "rows", t);
             }
             check_matched(&ann, &s)?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_size;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("5000"), Ok(5000));
+        assert_eq!(parse_size("100k"), Ok(100_000));
+        assert_eq!(parse_size("1.5M"), Ok(1_500_000));
+        assert!(parse_size("0").is_err());
+        assert!(parse_size("abc").is_err());
+        assert!(parse_size("-1k").is_err());
+    }
 }
