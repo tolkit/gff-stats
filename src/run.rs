@@ -9,6 +9,7 @@ use crate::dna;
 use crate::fasta;
 use crate::gff::{Annotation, Strand, Transcript};
 use crate::stats::{push_ratio, push_uint, CdsStats, Composition, Degeneracy};
+use crate::usage;
 use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -243,7 +244,15 @@ pub fn stat_header(deg: Degeneracy) -> String {
         cols.push(s.into());
     }
     cols.push(format!("n_{d}"));
-    for s in ["internal_stops", "gene_id", "longest"] {
+    for s in [
+        "internal_stops",
+        "gene_id",
+        "longest",
+        "gc3s",
+        "enc_wright",
+        "enc_sun",
+        "enc_expected",
+    ] {
         cols.push(s.into());
     }
     cols.join("\t") + "\n"
@@ -295,7 +304,18 @@ fn stat_row(buf: &mut Vec<u8>, r: &Row, s: &CdsStats, deg: Degeneracy) {
     push_uint(buf, s.internal_stops as u64);
     buf.push(b'\t');
     buf.extend_from_slice(r.gene.as_bytes());
-    buf.extend_from_slice(if r.longest { b"\t1\n" } else { b"\t0\n" });
+    buf.extend_from_slice(if r.longest { b"\t1" } else { b"\t0" });
+    let gc3s = usage::gc3s(&s.codons);
+    for v in [
+        gc3s,
+        usage::enc_wright(&s.codons),
+        Some(usage::enc_sun(&s.codons)),
+        gc3s.map(usage::enc_expected),
+    ] {
+        buf.push(b'\t');
+        push_ratio(buf, v);
+    }
+    buf.push(b'\n');
 }
 
 /// Compute per-transcript (or per-CDS) statistics and write them as TSV.
@@ -619,7 +639,7 @@ chrI\t.\tCDS\t19\t27\t.\t+\t0\tParent=h2
     fn stat_rows() {
         let (lines, _) = stat_table(GFF, FA, true, false);
         assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0].len(), 26);
+        assert_eq!(lines[0].len(), 30);
         assert_eq!(lines[0][4], "four_fold_deg_gc_per");
         let t1 = &lines[1];
         assert_eq!(&t1[..4], ["chr1", "t1", "1", "19"]);
@@ -630,7 +650,10 @@ chrI\t.\tCDS\t19\t27\t.\t+\t0\tParent=h2
         // third positions G C A A A
         assert_eq!(t1[12], "0.400000");
         assert_eq!(&t1[16..20], ["+", "2", "15", "5"]);
-        assert_eq!(&t1[22..], ["2", "0", "t1", "1"]);
+        assert_eq!(&t1[22..26], ["2", "0", "t1", "1"]);
+        // synonymous codons GCC GGA TTA: GC3s 1/3; no two-fold amino acid, so
+        // Wright's ENC is undefined; expected ENC 2 + 1/3 + 29/(1/9 + 4/9)
+        assert_eq!(&t1[26..], ["0.333333", "NA", "55.171429", "54.533333"]);
         let t2 = &lines[2];
         assert_eq!(&t2[..4], ["chr1", "t2", "21", "36"]);
         assert_eq!(&t2[16..20], ["-", "2", "12", "3"]);

@@ -9,6 +9,8 @@ sites (GC4), plus GC and AT skews.
   gene's representative isoform.
 - `summary`: the same statistics pooled per chromosome or in windows along each
   chromosome, one isoform per gene, alongside the genomic GC of each window.
+- `codons`: codon usage and RSCU tables for the genome, each sequence or each gene; `stat`
+  also reports ENC (Wright's and Sun et al.'s) and GC3s per transcript.
 - `seq`: CDS or proteins as FASTA, optionally one intact isoform per gene (`--longest`).
 
 The GFF is read once and the FASTA is streamed once, so a 430 Mb genome with 23,000
@@ -121,6 +123,10 @@ codons). Skews are (G−C)/(G+C) and (A−T)/(A+T).
 | `internal_stops` | stop codons before the last codon (standard code) |
 | `gene_id` | gene the transcript belongs to (see above) |
 | `longest` | 1 for the isoform `--longest` keeps for this gene, else 0 |
+| `gc3s` | GC at third positions of synonymous codons (Met, Trp and stops excluded) |
+| `enc_wright` | effective number of codons, Wright (1990), as computed by CodonW |
+| `enc_sun` | effective number of codons, Sun, Yang & Xia (2013) |
+| `enc_expected` | ENC expected from GC3s alone, 2 + s + 29/(s² + (1−s)²) (Wright 1990) |
 
 The first 16 columns are in the same order as in earlier versions.
 
@@ -162,6 +168,46 @@ counted transcripts lying entirely within one window. On the *Vanessa cardui* En
 annotation its per-chromosome GC3 was on average 0.059 higher (at most 0.098) than the
 site-pooled value, mostly because of the span weighting.
 
+## Codon usage (`codons`, and ENC in `stat`)
+
+```bash
+gff-stats codons -g annotation.gff3 -f genome.fa -o codon_usage.tsv          # whole genome
+gff-stats codons --by gene -g annotation.gff3 -f genome.fa -o per_gene.tsv  # or --by seq
+```
+
+`codons` writes a tidy codon usage table, 64 rows per group (the genome, each sequence
+or each gene), ordered by amino acid: `group`, `aa`, `codon`, `count`, `per_thousand`
+(of all codons, stops included), `fraction` (of the amino acid's codons) and `rscu`
+(relative synonymous codon usage: the fraction times the number of synonymous
+codons, so 1 means no preference). Counts are pooled over the isoform `--longest`
+keeps for each gene. Codons with ambiguous bases are left out. The per-gene table pivots
+directly to a gene × codon matrix for correspondence analysis.
+
+`stat` reports two versions of the effective number of codons per transcript (ENC,
+from 20 when each amino acid uses one codon to 61 when all synonymous codons are used
+equally):
+
+- `enc_wright` follows Wright (1990) as CodonW does: per amino acid
+  F = (nΣp² − 1)/(n − 1), averaged within the 2-, 3-, 4- and 6-fold classes, and
+  ENC = 2 + 9/F2 + 1/F3 + 5/F4 + 3/F6, capped at 61, with F3 = (F2 + F4)/2 when there
+  is no Ile and `NA` when a 2-, 4- or 6-fold class has no amino acid seen twice. It is
+  the version most published ENC–GC3s plots use, but it is inflated in short genes.
+- `enc_sun` follows Sun, Yang & Xia (2013, *Mol. Biol. Evol.* 30:191): six-fold amino
+  acids are split into their four- and two-codon families, F = Σ((nᵢ+1)/(n+m))² per
+  family (pseudocounts), averaged within family sizes weighted by n. It is always
+  defined and much more stable in short genes. Because of the split, its minimum is
+  about 23 rather than 20.
+
+`enc_expected` is the ENC expected if codon usage were shaped by GC3s alone; genes
+below it show additional codon bias, and (expected − observed)/expected is the usual
+ENC ratio. On the *Vanessa cardui* Ensembl annotation (one isoform per gene), the
+median ENC is 54.3 (Wright) and 52.9 (Sun). For genes under 100 codons, Wright's
+median rises to 60.1 while Sun's stays at 52.2. The two agree closely for genes of
+300 codons or more (r = 0.95), and 73% of genes lie below the GC3s expectation.
+
+All of these use the standard genetic code, so values for mitochondrial genes are not
+meaningful yet.
+
 ## Changes in 0.3.0
 
 This version is a rewrite. It uses about 250 times less CPU than 0.2 (0.6 instead of
@@ -185,8 +231,9 @@ The command line also changed:
   prefix inside a fixed `./gff-stats/` directory, and `seq -o` was ignored.
 - `seq` headers are now `>transcript_id gene=gene_id seqid:start-end(strand)` (per-CDS
   mode: `>transcript_id_cdsN ...`, numbered 5' to 3'), so the first word is a unique ID.
-- `attr_id` is the transcript ID in both modes, and ten columns were appended to the
-  table, including `gene_id` and `longest`.
-- New `--longest` option (one isoform per gene) and `summary` command (per-sequence and
-  window summaries, replacing `calculate_GC3_per_window.py`).
+- `attr_id` is the transcript ID in both modes, and 14 columns were appended to the
+  table, including `gene_id`, `longest` and the ENC columns.
+- New `--longest` option (one isoform per gene), `summary` command (per-sequence and
+  window summaries, replacing `calculate_GC3_per_window.py`), `codons` command (codon
+  usage and RSCU tables) and ENC/GC3s columns in `stat`.
 - The column `gc3_sker` was renamed `gc3_skew`.

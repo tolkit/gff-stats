@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use gff_stats::run::{self, SeqOptions, StatOptions, Summary};
 use gff_stats::summary::{self, SummaryOptions};
+use gff_stats::usage::{self, CodonOptions, GroupBy};
 use gff_stats::{gff, io, Degeneracy};
 
 /// Extract CDS regions defined in a GFF3/GTF file from a reference FASTA and
@@ -52,6 +53,24 @@ enum Cmd {
         #[command(flatten)]
         deg: DegArg,
     },
+    /// Codon usage tables: counts, per thousand, share of the amino acid and RSCU (TSV).
+    ///
+    /// Pooled over the isoform --longest would keep for each gene; per gene or per
+    /// sequence with --by. Per-transcript ENC and GC3s are columns of `stat`.
+    Codons {
+        #[command(flatten)]
+        common: Common,
+        /// Pool codon counts over the whole genome, per sequence, or per gene.
+        #[arg(short, long, value_enum, default_value_t = By::Genome)]
+        by: By,
+    },
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum By {
+    Genome,
+    Seq,
+    Gene,
 }
 
 #[derive(Args)]
@@ -309,6 +328,24 @@ fn real_main() -> Result<()> {
                 threads: common.threads,
             };
             let s = summary::summary(&ann, fasta, &opts, &mut out)?;
+            if !common.quiet {
+                report(&s, false, true, "rows", t);
+            }
+            check_matched(&ann, &s)?;
+        }
+        Cmd::Codons { common, by } => {
+            let ann = load(&common)?;
+            let fasta = io::open(&common.fasta)?;
+            let mut out = io::create(common.output.as_deref())?;
+            let opts = CodonOptions {
+                by: match by {
+                    By::Genome => GroupBy::Genome,
+                    By::Seq => GroupBy::Seq,
+                    By::Gene => GroupBy::Gene,
+                },
+                threads: common.threads,
+            };
+            let s = usage::codon_table(&ann, fasta, &opts, &mut out)?;
             if !common.quiet {
                 report(&s, false, true, "rows", t);
             }

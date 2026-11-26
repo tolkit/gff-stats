@@ -18,5 +18,7 @@ pub mod run;
 pub mod stats;
 /// Per-sequence and per-window summaries.
 pub mod summary;
+/// Codon usage: RSCU, ENC, GC3s.
+pub mod usage;
 
 pub use stats::Degeneracy;
