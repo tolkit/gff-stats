@@ -49,6 +49,10 @@ struct Common {
     /// Join the CDS lines of each transcript (spliced CDS) instead of treating each CDS line separately.
     #[arg(short, long)]
     spliced: bool,
+    /// Keep one isoform per gene: the longest CDS among isoforms with no internal
+    /// stop codons and a whole number of codons (the longest overall if none qualifies).
+    #[arg(short, long)]
+    longest: bool,
     /// Output file [default: stdout].
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -106,14 +110,20 @@ fn load(c: &Common) -> Result<gff::Annotation> {
         if r.split_ids > 0 {
             eprintln!("[-]\t{} parent IDs occur on more than one sequence/strand; kept as separate transcripts", r.split_ids);
         }
+        if r.split_genes > 0 {
+            eprintln!("[-]\t{} genes have transcripts on more than one sequence; --longest keeps one per gene per sequence", r.split_genes);
+        }
     }
     if ann.transcripts.is_empty() {
         eprintln!("[-]\tNo CDS features found in {}", c.gff.display());
+    } else if !c.quiet {
+        eprintln!("[+]\t{} genes", ann.genes.len());
     }
     Ok(ann)
 }
 
-fn report(s: &Summary, spliced: bool, what: &str, t: Instant) {
+fn report(s: &Summary, c: &Common, what: &str, t: Instant) {
+    let spliced = c.spliced;
     eprintln!(
         "[+]\tWrote {} {} for {} transcripts ({:.2}s)",
         s.records,
@@ -121,6 +131,12 @@ fn report(s: &Summary, spliced: bool, what: &str, t: Instant) {
         s.transcripts,
         t.elapsed().as_secs_f64()
     );
+    if c.longest && s.longest_overrides > 0 {
+        eprintln!(
+            "[+]\t--longest: in {} of {} genes the longest isoform has internal stops or a partial codon; a shorter intact one was kept",
+            s.longest_overrides, s.genes
+        );
+    }
     if s.out_of_bounds > 0 {
         eprintln!(
             "[-]\t{} transcripts skipped: a CDS extends past the end of its sequence",
@@ -199,11 +215,12 @@ fn real_main() -> Result<()> {
             let opts = StatOptions {
                 spliced: common.spliced,
                 degeneracy: degeneracy.into(),
+                longest: common.longest,
                 threads: common.threads,
             };
             let s = run::stat(&ann, fasta, &opts, &mut out)?;
             if !common.quiet {
-                report(&s, common.spliced, "rows", t);
+                report(&s, &common, "rows", t);
             }
             check_matched(&ann, &s)?;
         }
@@ -214,11 +231,12 @@ fn real_main() -> Result<()> {
             let opts = SeqOptions {
                 spliced: common.spliced,
                 protein,
+                longest: common.longest,
                 threads: common.threads,
             };
             let s = run::seq(&ann, fasta, &opts, &mut out)?;
             if !common.quiet {
-                report(&s, common.spliced, "records", t);
+                report(&s, &common, "records", t);
             }
             check_matched(&ann, &s)?;
         }

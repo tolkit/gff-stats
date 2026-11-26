@@ -59,6 +59,8 @@ impl Segment {
 #[derive(Clone, Debug)]
 pub struct Transcript {
     pub id: String,
+    /// Index into [`Annotation::genes`].
+    pub gene: u32,
     /// Index into [`Annotation::seqids`].
     pub seqid: u32,
     pub strand: Strand,
@@ -125,6 +127,8 @@ pub struct ParseReport {
     pub multi_parent: usize,
     /// Parent IDs reused on another sequence or strand (kept as separate transcripts).
     pub split_ids: usize,
+    /// Genes with transcripts on more than one sequence.
+    pub split_genes: usize,
 }
 
 /// All CDS-bearing transcripts of a GFF, indexed by sequence.
@@ -135,8 +139,32 @@ pub struct Annotation {
     /// Transcript indices per sequence, in order of first appearance.
     pub by_seqid: Vec<Vec<u32>>,
     pub transcripts: Vec<Transcript>,
+    /// Gene IDs, in order of first appearance among the transcripts.
+    pub genes: Vec<String>,
     pub report: ParseReport,
     seqid_map: HashMap<Vec<u8>, u32>,
+}
+
+/// Feature types that are never the parent of a transcript; their lines are
+/// skipped without reading attributes.
+const LEAF_TYPES: &[&[u8]] = &[
+    b"exon",
+    b"five_prime_UTR",
+    b"three_prime_UTR",
+    b"UTR",
+    b"5UTR",
+    b"3UTR",
+    b"start_codon",
+    b"stop_codon",
+    b"intron",
+    b"cDNA_match",
+    b"match_part",
+];
+
+/// `gene`, `pseudogene`, `ncRNA_gene`, `protein_coding_gene`... but not
+/// `V_gene_segment` and friends, which are transcript-level in NCBI files.
+fn is_gene_type(t: &[u8]) -> bool {
+    t == b"gene" || t == b"pseudogene" || t.ends_with(b"_gene")
 }
 
 impl Annotation {
@@ -148,6 +176,23 @@ impl Annotation {
 struct Builder {
     ann: Annotation,
     keys: HashMap<Vec<u8>, u32>,
+    /// ID -> (first Parent, is a gene type), for non-CDS features with both.
+    parents: HashMap<Vec<u8>, (Vec<u8>, bool)>,
+    /// GTF gene_id per transcript.
+    gtf_gene: Vec<Option<Vec<u8>>>,
+}
+
+/// Follow Parent links up from `id` to the first gene-typed feature, or to the
+/// top of the hierarchy. A transcript with no recorded parent is its own gene.
+fn resolve_gene<'a>(parents: &'a HashMap<Vec<u8>, (Vec<u8>, bool)>, id: &'a [u8]) -> &'a [u8] {
+    let mut cur = id;
+    for _ in 0..32 {
+        match parents.get(cur) {
+            None | Some((_, true)) => return cur,
+            Some((p, false)) => cur = p,
+        }
+    }
+    cur
 }
 
 impl Builder {
@@ -168,16 +213,76 @@ impl Builder {
         let t = self.ann.transcripts.len() as u32;
         self.ann.transcripts.push(Transcript {
             id: String::from_utf8_lossy(id).into_owned(),
+            gene: u32::MAX,
             seqid,
             strand,
             segments: Vec::with_capacity(4),
         });
+        self.gtf_gene.push(None);
         self.ann.by_seqid[seqid as usize].push(t);
         self.keys.insert(key, t);
         t
     }
 
-    fn add(&mut self, id: &[u8], seqid: u32, strand: Strand, seg: Segment) {
+    /// Record the ID -> Parent link of a non-CDS feature.
+    fn add_parent_link(&mut self, ftype: &[u8], attrs: &[u8]) {
+        let (mut id, mut parent) = (None, None);
+        for field in attrs.split(|&b| b == b';') {
+            let f = trim(field);
+            if let Some(v) = f.strip_prefix(b"ID=") {
+                id = Some(v);
+            } else if let Some(v) = f.strip_prefix(b"Parent=") {
+                parent = v.split(|&c| c == b',').next();
+            }
+        }
+        if let (Some(id), Some(p)) = (id, parent) {
+            if !id.is_empty() && !p.is_empty() && !self.parents.contains_key(id) {
+                self.parents
+                    .insert(id.to_vec(), (p.to_vec(), is_gene_type(ftype)));
+            }
+        }
+    }
+
+    /// Give every transcript a gene: GTF gene_id, else the gene found by
+    /// following Parent links.
+    fn resolve_genes(&mut self) {
+        let mut index: HashMap<Vec<u8>, u32> = HashMap::new();
+        let mut gene_seqid: Vec<u32> = Vec::new();
+        let mut split: Vec<bool> = Vec::new();
+        for (i, t) in self.ann.transcripts.iter_mut().enumerate() {
+            let name: &[u8] = match &self.gtf_gene[i] {
+                Some(g) => g,
+                None => resolve_gene(&self.parents, t.id.as_bytes()),
+            };
+            let g = match index.get(name) {
+                Some(&g) => g,
+                None => {
+                    let g = self.ann.genes.len() as u32;
+                    self.ann
+                        .genes
+                        .push(String::from_utf8_lossy(name).into_owned());
+                    index.insert(name.to_vec(), g);
+                    gene_seqid.push(t.seqid);
+                    split.push(false);
+                    g
+                }
+            };
+            if gene_seqid[g as usize] != t.seqid && !split[g as usize] {
+                split[g as usize] = true;
+                self.ann.report.split_genes += 1;
+            }
+            t.gene = g;
+        }
+    }
+
+    fn add(
+        &mut self,
+        id: &[u8],
+        gtf_gene: Option<&[u8]>,
+        seqid: u32,
+        strand: Strand,
+        seg: Segment,
+    ) {
         let t = match self.keys.get(id) {
             Some(&t) => {
                 let tr = &self.ann.transcripts[t as usize];
@@ -201,6 +306,9 @@ impl Builder {
             None => self.new_transcript(id.to_vec(), id, seqid, strand),
         };
         self.ann.transcripts[t as usize].segments.push(seg);
+        if let Some(g) = gtf_gene.filter(|g| !g.is_empty()) {
+            self.gtf_gene[t as usize].get_or_insert_with(|| g.to_vec());
+        }
     }
 }
 
@@ -235,25 +343,36 @@ enum Key<'a> {
     None,
 }
 
-fn transcript_key(attrs: &[u8]) -> Key<'_> {
+fn gtf_value(v: &[u8]) -> &[u8] {
+    let v = trim(v);
+    let v = v.strip_prefix(b"\"").unwrap_or(v);
+    v.strip_suffix(b"\"").unwrap_or(v)
+}
+
+/// The transcript key(s) of a CDS line and, for GTF, its gene_id.
+fn transcript_key(attrs: &[u8]) -> (Key<'_>, Option<&[u8]>) {
     let mut id = None;
+    let mut parent = None;
     let mut gtf = None;
+    let mut gene = None;
     for field in attrs.split(|&b| b == b';') {
         let f = trim(field);
         if let Some(v) = f.strip_prefix(b"Parent=") {
-            return Key::Parents(v);
+            parent = Some(v);
         } else if let Some(v) = f.strip_prefix(b"transcript_id ") {
-            let v = trim(v);
-            gtf = Some(v.strip_prefix(b"\"").unwrap_or(v));
-            gtf = gtf.map(|v| v.strip_suffix(b"\"").unwrap_or(v));
+            gtf = Some(gtf_value(v));
+        } else if let Some(v) = f.strip_prefix(b"gene_id ") {
+            gene = Some(gtf_value(v));
         } else if let Some(v) = f.strip_prefix(b"ID=") {
             id = Some(v);
         }
     }
-    match gtf.or(id) {
-        Some(v) if !v.is_empty() => Key::Single(v),
+    let key = match (parent, gtf.or(id)) {
+        (Some(p), _) => Key::Parents(p),
+        (None, Some(v)) if !v.is_empty() => Key::Single(v),
         _ => Key::None,
-    }
+    };
+    (key, gene)
 }
 
 /// Parse a GFF3/GTF stream, keeping CDS features. Parsing stops at a `##FASTA`
@@ -262,6 +381,8 @@ pub fn parse<R: BufRead>(mut r: R) -> Result<Annotation> {
     let mut b = Builder {
         ann: Annotation::default(),
         keys: HashMap::new(),
+        parents: HashMap::new(),
+        gtf_gene: Vec::new(),
     };
     let mut line = Vec::with_capacity(4096);
     let mut lineno = 0usize;
@@ -292,7 +413,14 @@ pub fn parse<R: BufRead>(mut r: R) -> Result<Annotation> {
         let _source = cols.next();
         match cols.next() {
             Some(b"CDS") => {}
-            Some(_) => continue,
+            Some(ftype) => {
+                if !LEAF_TYPES.contains(&ftype) {
+                    if let Some(attrs) = cols.nth(5) {
+                        b.add_parent_link(ftype, attrs);
+                    }
+                }
+                continue;
+            }
             None => bail!("GFF line {lineno}: fewer than 3 tab-separated columns"),
         }
         b.ann.report.cds_lines += 1;
@@ -342,20 +470,21 @@ pub fn parse<R: BufRead>(mut r: R) -> Result<Annotation> {
             last_sidx
         };
 
-        match transcript_key(attrs) {
+        let (key, gene) = transcript_key(attrs);
+        match key {
             Key::Parents(ps) => {
                 if ps.contains(&b',') {
                     b.ann.report.multi_parent += 1;
                 }
                 for p in ps.split(|&c| c == b',').filter(|p| !p.is_empty()) {
-                    b.add(p, sidx, strand, seg);
+                    b.add(p, gene, sidx, strand, seg);
                 }
             }
-            Key::Single(id) => b.add(id, sidx, strand, seg),
+            Key::Single(id) => b.add(id, gene, sidx, strand, seg),
             Key::None => {
                 b.ann.report.unnamed += 1;
                 let name = format!("{}:{}-{}", String::from_utf8_lossy(seqid), start, end);
-                b.add(name.as_bytes(), sidx, strand, seg);
+                b.add(name.as_bytes(), gene, sidx, strand, seg);
             }
         }
     }
@@ -365,6 +494,7 @@ pub fn parse<R: BufRead>(mut r: R) -> Result<Annotation> {
         t.segments.sort_unstable();
         t.segments.dedup();
     }
+    b.resolve_genes();
     Ok(b.ann)
 }
 
@@ -426,6 +556,55 @@ ACGT
         assert_eq!(a.report.multi_parent, 1);
         assert_eq!(a.report.unnamed, 1);
         assert_eq!(a.report.unknown_strand, 1);
+    }
+
+    fn genes(a: &Annotation) -> Vec<(&str, &str)> {
+        a.transcripts
+            .iter()
+            .map(|t| (t.id.as_str(), a.genes[t.gene as usize].as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn resolves_genes_through_parent_links() {
+        let gff = b"c\t.\tgene\t1\t100\t.\t+\t.\tID=g1
+c\t.\tmRNA\t1\t100\t.\t+\t.\tID=t1;Parent=g1
+c\t.\tCDS\t1\t9\t.\t+\t0\tParent=t1
+c\t.\tCDS\t1\t9\t.\t+\t0\tParent=t2
+c\t.\tmRNA\t1\t100\t.\t+\t.\tID=t2;Parent=g1
+c\t.\tCDS\t20\t28\t.\t+\t0\tParent=gX
+c\t.\tCDS\t30\t38\t.\t+\t0\tParent=orphan
+c\t.\tgene\t40\t90\t.\t+\t.\tID=g3
+c\t.\tV_gene_segment\t40\t90\t.\t+\t.\tID=seg;Parent=g3
+c\t.\texon\t40\t90\t.\t+\t.\tID=e1;Parent=seg
+c\t.\tCDS\t40\t48\t.\t+\t0\tParent=seg
+c\t.\tgene\t50\t90\t.\t+\t.\tID=g4;Parent=operon1
+c\t.\tmRNA\t50\t90\t.\t+\t.\tID=t4;Parent=g4
+c\t.\tCDS\t50\t58\t.\t+\t0\tParent=t4
+";
+        let a = parse(&gff[..]).unwrap();
+        assert_eq!(
+            genes(&a),
+            [
+                ("t1", "g1"),
+                ("t2", "g1"), // mRNA line after its CDS
+                ("gX", "gX"), // CDS parented by a gene directly
+                ("orphan", "orphan"),
+                ("seg", "g3"), // walks past V_gene_segment
+                ("t4", "g4"),  // stops at the gene, not the operon
+            ]
+        );
+        assert_eq!(a.genes, ["g1", "gX", "orphan", "g3", "g4"]);
+    }
+
+    #[test]
+    fn gtf_gene_id_and_split_genes() {
+        let gtf = b"a\tx\tCDS\t1\t3\t.\t+\t0\tgene_id \"G\"; transcript_id \"T1\";
+b\tx\tCDS\t1\t3\t.\t+\t0\tgene_id \"G\"; transcript_id \"T2\";
+";
+        let a = parse(&gtf[..]).unwrap();
+        assert_eq!(genes(&a), [("T1", "G"), ("T2", "G")]);
+        assert_eq!(a.report.split_genes, 1);
     }
 
     #[test]

@@ -26,9 +26,11 @@ cargo install --path .   # or: cargo build --release; ./target/release/gff-stats
 gff-stats stat -s -g annotation.gff3.gz -f genome.fa.gz -o stats.tsv
 # one row per CDS line
 gff-stats stat -g annotation.gff3 -f genome.fa > per_cds.tsv
-# spliced CDS / proteins as FASTA
+# one isoform per gene, e.g. for genome-wide summaries or OrthoFinder
+gff-stats stat -s --longest -g annotation.gff3 -f genome.fa -o genes.tsv
+gff-stats seq -s -p --longest -g annotation.gff3 -f genome.fa -o proteins.fa
+# spliced CDS as FASTA
 gff-stats seq -s -g annotation.gff3 -f genome.fa -o cds.fa
-gff-stats seq -s -p -g annotation.gff3 -f genome.fa -o proteins.fa
 ```
 
 ```
@@ -38,18 +40,37 @@ Options:
   -g, --gff <GFF>                GFF3 or GTF annotation (plain or gzipped; '-' for stdin)
   -f, --fasta <FASTA>            Reference FASTA (plain, gzipped or bgzipped)
   -s, --spliced                  Join the CDS lines of each transcript (spliced CDS) instead of treating each CDS line separately
+  -l, --longest                  Keep one isoform per gene: the longest CDS among isoforms with no internal stop codons and a whole number of codons (the longest overall if none qualifies)
   -o, --output <OUTPUT>          Output file [default: stdout]
   -t, --threads <THREADS>        Worker threads. Reading the FASTA is the bottleneck, so more than 2 rarely helps [default: 2]
   -q, --quiet                    Do not print progress and the summary to stderr
   -d, --degeneracy <DEGENERACY>  Codons used for the degenerate-site (GC4) columns [default: fourfold] [possible values: fourfold, sixfold]
 ```
 
-`gff-stats seq` takes the same `-g -f -s -o -t -q` options plus `-p/--protein`.
+`gff-stats seq` takes the same `-g -f -s -l -o -t -q` options plus `-p/--protein`.
 
 Output is written in FASTA order and, within a sequence, in GFF order; it is the same for
 any number of threads. A summary on stderr reports transcripts that were skipped (a CDS
 past the end of its sequence), GFF sequences missing from the FASTA, transcripts whose
 length is not a multiple of three, and transcripts with internal stop codons.
+
+## Genes and `--longest`
+
+Each transcript is assigned to a gene by following `Parent` links up from the
+transcript (CDS → mRNA → gene) to the first feature whose type is `gene`,
+`pseudogene` or `*_gene`, or to the top of the hierarchy; in GTF the `gene_id`
+attribute is used. A transcript with no parent is its own gene.
+
+`--longest` keeps one isoform per gene. It prefers *intact* isoforms (no internal
+stop codons and a whole number of codons after the 5' phase) and takes the longest
+CDS among them; only if no isoform is intact does it take the longest overall. Ties
+go to the isoform that comes first in the GFF. This differs from a plain
+longest-isoform filter, which can pick a broken isoform as a gene's representative,
+and the summary on stderr says how often the rule changed the choice. Without
+`--longest`, `stat` still reports every isoform with a `longest` column marking the
+one that would be kept, so the table can be filtered later. Selection is done per
+sequence: a gene with transcripts on several sequences (reported on stderr) keeps
+one isoform on each.
 
 ## How CDS are assembled
 
@@ -90,6 +111,8 @@ codons). Skews are (G−C)/(G+C) and (A−T)/(A+T).
 | `gc1_per`, `gc2_per` | first and second codon positions |
 | `n_four_fold` | four-fold codons (the GC4 denominator; `n_six_fold` with `-d sixfold`) |
 | `internal_stops` | stop codons before the last codon (standard code) |
+| `gene_id` | gene the transcript belongs to (see above) |
+| `longest` | 1 for the isoform `--longest` keeps for this gene, else 0 |
 
 The first 16 columns are in the same order as in earlier versions.
 
@@ -123,7 +146,9 @@ The command line also changed:
 
 - `-o` is now an output file and output goes to stdout by default. Before, `-o` was a
   prefix inside a fixed `./gff-stats/` directory, and `seq -o` was ignored.
-- `seq` headers are now `>transcript_id seqid:start-end(strand)` (per-CDS mode:
-  `>transcript_id_cdsN ...`, numbered 5' to 3'), so the first word is a unique ID.
-- `attr_id` is the transcript ID in both modes, and eight columns were appended to the table.
+- `seq` headers are now `>transcript_id gene=gene_id seqid:start-end(strand)` (per-CDS
+  mode: `>transcript_id_cdsN ...`, numbered 5' to 3'), so the first word is a unique ID.
+- `attr_id` is the transcript ID in both modes, and ten columns were appended to the
+  table, including `gene_id` and `longest`.
+- New `--longest` option (one isoform per gene).
 - The column `gc3_sker` was renamed `gc3_skew`.

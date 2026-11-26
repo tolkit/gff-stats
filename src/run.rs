@@ -11,7 +11,7 @@ use crate::gff::{Annotation, Strand, Transcript};
 use crate::stats::{push_ratio, push_uint, CdsStats, Composition, Degeneracy};
 use anyhow::Result;
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -33,6 +33,11 @@ pub struct Summary {
     pub missing: Vec<(String, usize)>,
     /// FASTA records seen more than once (only the first is used).
     pub duplicate_records: usize,
+    /// Genes seen (counted per sequence; only computed for `stat` or `--longest`).
+    pub genes: usize,
+    /// Genes where `--longest` chose a shorter intact isoform over a longer one
+    /// with internal stops or a partial codon.
+    pub longest_overrides: usize,
 }
 
 #[derive(Default)]
@@ -42,6 +47,8 @@ struct Tally {
     out_of_bounds: AtomicUsize,
     not_mod3: AtomicUsize,
     internal_stops: AtomicUsize,
+    genes: AtomicUsize,
+    longest_overrides: AtomicUsize,
 }
 
 impl Tally {
@@ -156,7 +163,51 @@ fn finish(mut s: Summary, t: Tally) -> Summary {
     s.out_of_bounds = t.out_of_bounds.into_inner();
     s.not_mod3 = t.not_mod3.into_inner();
     s.internal_stops = t.internal_stops.into_inner();
+    s.genes = t.genes.into_inner();
+    s.longest_overrides = t.longest_overrides.into_inner();
     s
+}
+
+/// The isoform `--longest` keeps for each gene among the transcripts `tids` of one
+/// sequence: the longest CDS among *intact* isoforms (no internal stop codons and a
+/// whole number of codons after the 5' phase), or the longest overall if none is
+/// intact. Ties go to the first in GFF order.
+///
+/// Returns a keep flag per entry of `tids`, the number of genes, and the number of
+/// genes where a shorter intact isoform was preferred to a longer broken one.
+pub fn select_longest(
+    ann: &Annotation,
+    contig: &[u8],
+    tids: &[u32],
+    cds: &mut Vec<u8>,
+) -> (Vec<bool>, usize, usize) {
+    // gene -> (position in tids, (intact, length), longest length of any isoform)
+    let mut best: HashMap<u32, (usize, (bool, usize), usize)> = HashMap::new();
+    for (k, &ti) in tids.iter().enumerate() {
+        let t = &ann.transcripts[ti as usize];
+        if !t.fits(contig.len()) {
+            continue;
+        }
+        t.splice_into(contig, cds);
+        let s = CdsStats::compute(cds, t.five_prime_phase());
+        let key = (s.internal_stops == 0 && s.trailing == 0, t.cds_len());
+        best.entry(t.gene)
+            .and_modify(|b| {
+                if key > b.1 {
+                    b.0 = k;
+                    b.1 = key;
+                }
+                b.2 = b.2.max(key.1);
+            })
+            .or_insert((k, key, key.1));
+    }
+    let mut keep = vec![false; tids.len()];
+    let mut overrides = 0;
+    for &(k, (_, len), longest) in best.values() {
+        keep[k] = true;
+        overrides += (len < longest) as usize;
+    }
+    (keep, best.len(), overrides)
 }
 
 /// Options for [`stat`].
@@ -165,6 +216,8 @@ pub struct StatOptions {
     /// One row per transcript (spliced CDS) rather than per CDS line.
     pub spliced: bool,
     pub degeneracy: Degeneracy,
+    /// Only report the isoform [`select_longest`] keeps for each gene.
+    pub longest: bool,
     pub threads: usize,
 }
 
@@ -187,7 +240,9 @@ pub fn stat_header(deg: Degeneracy) -> String {
         cols.push(s.into());
     }
     cols.push(format!("n_{d}"));
-    cols.push("internal_stops".into());
+    for s in ["internal_stops", "gene_id", "longest"] {
+        cols.push(s.into());
+    }
     cols.join("\t") + "\n"
 }
 
@@ -198,31 +253,32 @@ fn push_comp4(buf: &mut Vec<u8>, c: &Composition) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stat_row(
-    buf: &mut Vec<u8>,
-    seqid: &str,
-    t: &Transcript,
+/// One row of the `stat` table.
+struct Row<'a> {
+    seqid: &'a str,
+    t: &'a Transcript,
+    gene: &'a str,
     start: usize,
     end: usize,
     n_cds: usize,
-    s: &CdsStats,
-    deg: Degeneracy,
-) {
-    buf.extend_from_slice(seqid.as_bytes());
+    longest: bool,
+}
+
+fn stat_row(buf: &mut Vec<u8>, r: &Row, s: &CdsStats, deg: Degeneracy) {
+    buf.extend_from_slice(r.seqid.as_bytes());
     buf.push(b'\t');
-    buf.extend_from_slice(t.id.as_bytes());
+    buf.extend_from_slice(r.t.id.as_bytes());
     buf.push(b'\t');
-    push_uint(buf, start as u64);
+    push_uint(buf, r.start as u64);
     buf.push(b'\t');
-    push_uint(buf, end as u64);
+    push_uint(buf, r.end as u64);
     let four = s.degenerate_third(deg);
     push_comp4(buf, &four);
     push_comp4(buf, &s.whole());
     push_comp4(buf, &s.pos[2]);
     buf.push(b'\t');
-    buf.push(t.strand.symbol());
-    for v in [n_cds, s.len, s.n_codons] {
+    buf.push(r.t.strand.symbol());
+    for v in [r.n_cds, s.len, s.n_codons] {
         buf.push(b'\t');
         push_uint(buf, v as u64);
     }
@@ -234,7 +290,9 @@ fn stat_row(
     push_uint(buf, four.acgt());
     buf.push(b'\t');
     push_uint(buf, s.internal_stops as u64);
-    buf.push(b'\n');
+    buf.push(b'\t');
+    buf.extend_from_slice(r.gene.as_bytes());
+    buf.extend_from_slice(if r.longest { b"\t1\n" } else { b"\t0\n" });
 }
 
 /// Compute per-transcript (or per-CDS) statistics and write them as TSV.
@@ -247,38 +305,45 @@ where
     let tally = Tally::default();
     let summary = process(ann, fasta, opts.threads, out, |seqid, contig, tids, buf| {
         let mut cds = Vec::new();
+        let (keep, genes, overrides) = select_longest(ann, contig, tids, &mut cds);
         let (mut done, mut rows, mut oob, mut nm3, mut stops) = (0, 0, 0, 0, 0);
-        for &ti in tids {
+        for (k, &ti) in tids.iter().enumerate() {
             let t = &ann.transcripts[ti as usize];
             if !t.fits(contig.len()) {
                 oob += 1;
                 continue;
             }
+            if opts.longest && !keep[k] {
+                continue;
+            }
             done += 1;
+            let mut row = Row {
+                seqid,
+                t,
+                gene: &ann.genes[t.gene as usize],
+                start: t.start(),
+                end: t.end(),
+                n_cds: t.segments.len(),
+                longest: keep[k],
+            };
             if opts.spliced {
                 t.splice_into(contig, &mut cds);
                 let s = CdsStats::compute(&cds, t.five_prime_phase());
                 nm3 += (s.trailing != 0) as usize;
                 stops += (s.internal_stops > 0) as usize;
-                stat_row(
-                    buf,
-                    seqid,
-                    t,
-                    t.start(),
-                    t.end(),
-                    t.segments.len(),
-                    &s,
-                    opts.degeneracy,
-                );
+                stat_row(buf, &row, &s, opts.degeneracy);
                 rows += 1;
             } else {
                 let mut any_stop = false;
+                row.n_cds = 1;
                 for seg in t.segments_5to3() {
                     cds.clear();
                     seg.extract_into(contig, t.strand, &mut cds);
                     let s = CdsStats::compute(&cds, seg.phase.unwrap_or(0) as usize);
                     any_stop |= s.internal_stops > 0;
-                    stat_row(buf, seqid, t, seg.start, seg.end, 1, &s, opts.degeneracy);
+                    row.start = seg.start;
+                    row.end = seg.end;
+                    stat_row(buf, &row, &s, opts.degeneracy);
                     rows += 1;
                 }
                 stops += any_stop as usize;
@@ -289,6 +354,8 @@ where
         Tally::add(&tally.out_of_bounds, oob);
         Tally::add(&tally.not_mod3, nm3);
         Tally::add(&tally.internal_stops, stops);
+        Tally::add(&tally.genes, genes);
+        Tally::add(&tally.longest_overrides, overrides);
     })?;
     Ok(finish(summary, tally))
 }
@@ -301,13 +368,17 @@ pub struct SeqOptions {
     /// Translate (standard code; one terminal stop removed). Either way, output
     /// starts at the first complete codon (the 5' phase bases are dropped).
     pub protein: bool,
+    /// Only write the isoform [`select_longest`] keeps for each gene.
+    pub longest: bool,
     pub threads: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fasta_header(
     buf: &mut Vec<u8>,
     id: &str,
     suffix: Option<usize>,
+    gene: &str,
     seqid: &str,
     start: usize,
     end: usize,
@@ -319,6 +390,8 @@ fn fasta_header(
         buf.extend_from_slice(b"_cds");
         push_uint(buf, k as u64);
     }
+    buf.extend_from_slice(b" gene=");
+    buf.extend_from_slice(gene.as_bytes());
     buf.push(b' ');
     buf.extend_from_slice(seqid.as_bytes());
     buf.push(b':');
@@ -359,19 +432,31 @@ where
     let tally = Tally::default();
     let summary = process(ann, fasta, opts.threads, out, |seqid, contig, tids, buf| {
         let mut cds = Vec::new();
+        let keep = if opts.longest {
+            let (keep, genes, overrides) = select_longest(ann, contig, tids, &mut cds);
+            Tally::add(&tally.genes, genes);
+            Tally::add(&tally.longest_overrides, overrides);
+            keep
+        } else {
+            vec![true; tids.len()]
+        };
         let (mut done, mut recs, mut oob, mut nm3, mut stops) = (0, 0, 0, 0, 0);
-        for &ti in tids {
+        for (k, &ti) in tids.iter().enumerate() {
             let t = &ann.transcripts[ti as usize];
             if !t.fits(contig.len()) {
                 oob += 1;
                 continue;
             }
+            if !keep[k] {
+                continue;
+            }
             done += 1;
+            let gene = &ann.genes[t.gene as usize];
             if opts.spliced {
                 t.splice_into(contig, &mut cds);
                 let phase = t.five_prime_phase();
                 nm3 += ((cds.len().saturating_sub(phase)) % 3 != 0) as usize;
-                fasta_header(buf, &t.id, None, seqid, t.start(), t.end(), t.strand);
+                fasta_header(buf, &t.id, None, gene, seqid, t.start(), t.end(), t.strand);
                 stops += fasta_body(buf, &cds, phase, opts.protein) as usize;
                 recs += 1;
             } else {
@@ -379,7 +464,16 @@ where
                 for (k, seg) in t.segments_5to3().enumerate() {
                     cds.clear();
                     seg.extract_into(contig, t.strand, &mut cds);
-                    fasta_header(buf, &t.id, Some(k + 1), seqid, seg.start, seg.end, t.strand);
+                    fasta_header(
+                        buf,
+                        &t.id,
+                        Some(k + 1),
+                        gene,
+                        seqid,
+                        seg.start,
+                        seg.end,
+                        t.strand,
+                    );
                     any_stop |=
                         fasta_body(buf, &cds, seg.phase.unwrap_or(0) as usize, opts.protein);
                     recs += 1;
@@ -418,21 +512,61 @@ chr2\t.\tCDS\t1\t9\t.\t+\t0\tParent=t4
 chr9\t.\tCDS\t1\t9\t.\t+\t0\tParent=t5
 ";
 
+    // Gene G has three isoforms on chrI:
+    //   a: 1-9            ATG AAA TAA                (9 bp, intact)
+    //   b: 1-18           ATG AAA TAA GCC GGC TAA    (18 bp, internal stop)
+    //   c: 1-6 + 10-18    ATG AAA GCC GGC TAA        (15 bp, intact) <- kept
+    // Gene H has two identical isoforms h1, h2 (19-27, ATG TTT TGA): h1 is kept.
+    const ISO_FA: &[u8] = b">chrI\nATGAAATAAGCCGGCTAAATGTTTTGA\n";
+    const ISO_GFF: &[u8] = b"chrI\t.\tgene\t1\t18\t.\t+\t.\tID=G
+chrI\t.\tmRNA\t1\t9\t.\t+\t.\tID=a;Parent=G
+chrI\t.\tCDS\t1\t9\t.\t+\t0\tParent=a
+chrI\t.\tmRNA\t1\t18\t.\t+\t.\tID=b;Parent=G
+chrI\t.\tCDS\t1\t18\t.\t+\t0\tParent=b
+chrI\t.\tmRNA\t1\t18\t.\t+\t.\tID=c;Parent=G
+chrI\t.\tCDS\t1\t6\t.\t+\t0\tParent=c
+chrI\t.\tCDS\t10\t18\t.\t+\t0\tParent=c
+chrI\t.\tgene\t19\t27\t.\t+\t.\tID=H
+chrI\t.\tmRNA\t19\t27\t.\t+\t.\tID=h1;Parent=H
+chrI\t.\tCDS\t19\t27\t.\t+\t0\tParent=h1
+chrI\t.\tmRNA\t19\t27\t.\t+\t.\tID=h2;Parent=H
+chrI\t.\tCDS\t19\t27\t.\t+\t0\tParent=h2
+";
+
     fn seq_out(spliced: bool, protein: bool) -> (String, Summary) {
         let ann = gff::parse(GFF).unwrap();
         let mut out = Vec::new();
-        let s = seq(
-            &ann,
-            FA,
-            &SeqOptions {
-                spliced,
-                protein,
-                threads: 2,
-            },
-            &mut out,
-        )
-        .unwrap();
+        let opts = SeqOptions {
+            spliced,
+            protein,
+            longest: false,
+            threads: 2,
+        };
+        let s = seq(&ann, FA, &opts, &mut out).unwrap();
         (String::from_utf8(out).unwrap(), s)
+    }
+
+    fn stat_table(
+        gff: &[u8],
+        fa: &[u8],
+        spliced: bool,
+        longest: bool,
+    ) -> (Vec<Vec<String>>, Summary) {
+        let ann = gff::parse(gff).unwrap();
+        let mut out = Vec::new();
+        let opts = StatOptions {
+            spliced,
+            degeneracy: Degeneracy::Fourfold,
+            longest,
+            threads: 3,
+        };
+        let s = stat(&ann, fa, &opts, &mut out).unwrap();
+        let rows = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| l.split('\t').map(String::from).collect())
+            .collect();
+        (rows, s)
     }
 
     #[test]
@@ -442,7 +576,7 @@ chr9\t.\tCDS\t1\t9\t.\t+\t0\tParent=t5
         // minus one base of 5' phase
         assert_eq!(
             nt,
-            ">t1 chr1:1-19(+)\nATGGCCGGATTATAA\n>t2 chr1:21-36(-)\nATGCGTCGTAA\n>t4 chr2:1-9(+)\nATGAAATGA\n"
+            ">t1 gene=t1 chr1:1-19(+)\nATGGCCGGATTATAA\n>t2 gene=t2 chr1:21-36(-)\nATGCGTCGTAA\n>t4 gene=t4 chr2:1-9(+)\nATGAAATGA\n"
         );
         assert_eq!(s.transcripts, 3);
         assert_eq!(s.out_of_bounds, 1);
@@ -453,31 +587,22 @@ chr9\t.\tCDS\t1\t9\t.\t+\t0\tParent=t5
         // t2 from offset 1: ATG CGT CGT AA -> MRR
         assert_eq!(
             aa,
-            ">t1 chr1:1-19(+)\nMAGL\n>t2 chr1:21-36(-)\nMRR\n>t4 chr2:1-9(+)\nMK\n"
+            ">t1 gene=t1 chr1:1-19(+)\nMAGL\n>t2 gene=t2 chr1:21-36(-)\nMRR\n>t4 gene=t4 chr2:1-9(+)\nMK\n"
         );
     }
 
     #[test]
     fn unspliced_records_are_in_transcription_order() {
         let (nt, s) = seq_out(false, false);
-        assert!(nt.starts_with(">t1_cds1 chr1:1-6(+)\nATGGCC\n>t1_cds2 chr1:11-19(+)\nGGATTATAA\n>t2_cds1 chr1:31-36(-)\nATGCG\n>t2_cds2 chr1:21-26(-)\nTCGTAA\n"));
+        assert!(nt.starts_with(">t1_cds1 gene=t1 chr1:1-6(+)\nATGGCC\n>t1_cds2 gene=t1 chr1:11-19(+)\nGGATTATAA\n>t2_cds1 gene=t2 chr1:31-36(-)\nATGCG\n>t2_cds2 gene=t2 chr1:21-26(-)\nTCGTAA\n"));
         assert_eq!(s.records, 5);
     }
 
     #[test]
     fn stat_rows() {
-        let ann = gff::parse(GFF).unwrap();
-        let mut out = Vec::new();
-        let opts = StatOptions {
-            spliced: true,
-            degeneracy: Degeneracy::Fourfold,
-            threads: 3,
-        };
-        stat(&ann, FA, &opts, &mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
-        let lines: Vec<Vec<&str>> = out.lines().map(|l| l.split('\t').collect()).collect();
+        let (lines, _) = stat_table(GFF, FA, true, false);
         assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0].len(), 24);
+        assert_eq!(lines[0].len(), 26);
         assert_eq!(lines[0][4], "four_fold_deg_gc_per");
         let t1 = &lines[1];
         assert_eq!(&t1[..4], ["chr1", "t1", "1", "19"]);
@@ -488,13 +613,65 @@ chr9\t.\tCDS\t1\t9\t.\t+\t0\tParent=t5
         // third positions G C A A A
         assert_eq!(t1[12], "0.400000");
         assert_eq!(&t1[16..20], ["+", "2", "15", "5"]);
-        assert_eq!(t1[22], "2");
-        assert_eq!(t1[23], "0");
+        assert_eq!(&t1[22..], ["2", "0", "t1", "1"]);
         let t2 = &lines[2];
         assert_eq!(&t2[..4], ["chr1", "t2", "21", "36"]);
         assert_eq!(&t2[16..20], ["-", "2", "12", "3"]);
         // chr2: ATG AAA TGA, no four-fold codons -> NA
         assert_eq!(lines[3][4], "NA");
+    }
+
+    #[test]
+    fn longest_prefers_intact_isoforms() {
+        let (all, s) = stat_table(ISO_GFF, ISO_FA, true, false);
+        let flags: Vec<(&str, &str, &str)> = all[1..]
+            .iter()
+            .map(|r| (r[1].as_str(), r[24].as_str(), r[25].as_str()))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("a", "G", "0"),
+                ("b", "G", "0"),
+                ("c", "G", "1"),
+                ("h1", "H", "1"),
+                ("h2", "H", "0")
+            ]
+        );
+        assert_eq!((s.genes, s.longest_overrides), (2, 1));
+
+        let (kept, s) = stat_table(ISO_GFF, ISO_FA, false, true);
+        let ids: Vec<&str> = kept[1..].iter().map(|r| r[1].as_str()).collect();
+        assert_eq!(ids, ["c", "c", "h1"]); // per-CDS rows of the kept isoforms
+        assert_eq!(s.transcripts, 2);
+
+        let ann = gff::parse(ISO_GFF).unwrap();
+        let mut out = Vec::new();
+        let opts = SeqOptions {
+            spliced: true,
+            protein: true,
+            longest: true,
+            threads: 1,
+        };
+        seq(&ann, ISO_FA, &opts, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            ">c gene=G chrI:1-18(+)\nMKAG\n>h1 gene=H chrI:19-27(+)\nMF\n"
+        );
+    }
+
+    #[test]
+    fn longest_falls_back_to_longest_broken_isoform() {
+        // only b (internal stop) and a shorter broken isoform d (partial codon)
+        let gff = b"chrI\t.\tCDS\t1\t18\t.\t+\t0\tParent=b;gene=x
+chrI\t.\tCDS\t1\t10\t.\t+\t0\tParent=d
+chrI\t.\tmRNA\t1\t18\t.\t+\t.\tID=b;Parent=G
+chrI\t.\tmRNA\t1\t10\t.\t+\t.\tID=d;Parent=G
+";
+        let (kept, s) = stat_table(gff, ISO_FA, true, true);
+        let ids: Vec<&str> = kept[1..].iter().map(|r| r[1].as_str()).collect();
+        assert_eq!(ids, ["b"]);
+        assert_eq!(s.longest_overrides, 0);
     }
 
     #[test]
@@ -505,6 +682,7 @@ chr9\t.\tCDS\t1\t9\t.\t+\t0\tParent=t5
             let opts = StatOptions {
                 spliced: false,
                 degeneracy: Degeneracy::Sixfold,
+                longest: false,
                 threads,
             };
             stat(&ann, FA, &opts, &mut out).unwrap();
