@@ -32,9 +32,12 @@ def calculate_GC3_in_windows(table_file, chr_windows_GC3_dict, chr_windows_lengt
     with open(table_file, 'r') as table:
         # Read in output of gff-stats (fron spliced mode)
         for line in table:
-                if not line.startswith('ID'):
-                    cols = line.rstrip("\n").split()
+                # skip the header (starts with "fasta_id"; "ID" in old versions)
+                if not line.startswith(('ID', 'fasta_id')):
+                    cols = line.rstrip("\n").split("\t")
                     chr, start, stop, gc3_per = cols[0], cols[2], cols[3], cols[12]
+                    if gc3_per in ('NA', 'NaN', 'nan'): # no complete codons
+                        continue
                     int_start = int(int(start)/window_size) # get what window it is in
                     int_stop = int(int(stop)/window_size) # get what window it is in
                     length = abs(int(stop) - int(start)) #  # get absolute length as 'stop' may be higher or lower than 'start' depending on orientation +/-

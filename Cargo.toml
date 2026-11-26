@@ -1,14 +1,22 @@
 [package]
 name = "gff-stats"
-version = "0.2.2"
+version = "0.3.0"
 authors = ["Max Brown <mb39@sanger.ac.uk>"]
 edition = "2021"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+rust-version = "1.88"
+description = "Extract CDS from a GFF3/GTF + FASTA pair and compute codon-position composition statistics (GC, GC1-3, GC4, skews)."
+repository = "https://github.com/tolkit/gff-stats"
+license = "MIT"
+readme = "README.md"
+keywords = ["bioinformatics", "genomics", "gff", "codon", "gc-content"]
+categories = ["science", "command-line-utilities"]
 
 [dependencies]
-bio = "1.1.0"
-bio-types = "0.13.0"
-clap = {version = "4.1.1", features = ["cargo"]}
-rayon = "1.6.1"
-anyhow = "1.0.68"
+anyhow = "1.0.100"
+clap = { version = "4.6", features = ["derive"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+rayon = "1.11"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

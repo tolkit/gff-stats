@@ -1,127 +1,129 @@
 # GFF(3) stats
 
-Given a genome and a corresponding GFF3 file, calculate various statistics on the coding regions (or extract them).
+Given a genome and a matching GFF3 (or GTF) annotation, `gff-stats` extracts the coding
+sequence (CDS) of every transcript and computes composition statistics on it: GC content
+of the whole CDS, of each codon position (GC1, GC2, GC3) and of four-fold degenerate
+sites (GC4), plus GC and AT skews. It can also write the CDS, or their translations, as
+FASTA (the same sequences as `gffread -x` / `-y`).
 
-Current output is a tsv, with bed-like first four columns (i.e. sequence ID, attribute Parent ID, start, end...).
+The GFF is read once and the FASTA is streamed once, so a 430 Mb genome with 23,000
+transcripts takes about half a second. Both inputs may be gzipped or bgzipped.
 
-GC percent, GC skew, AT percent, and AC skew are calculated for each:
-- raw CDS (or spliced CDS) (GC)
-- four(six)-fold degenerate sites from the CDS (GC4)
-- third codon position for each codon in the CDS (GC3)
-
-gff-stats can also extract CDS/spliced CDS as a nucleotide or protein string to a fasta file (see below). Note this functionality is also provided by <a href="https://github.com/gpertea/gffread">gffread</a> (see below). `gffread` may be faster as it indexes the fasta for quick random access.
-
-Note: gff-stats requires the length of coding sequences of a given transcript to add up to a value divisible by three. In case any transcripts violate this assumption, they can be filtered out with the following script before running gff-stats: https://github.com/charlottewright/genomics_tools/blob/main/gff3_handling/filter_non_divisible_by_three_transcripts.py 
 ## Build
 
-Building <a href="https://www.rust-lang.org/tools/install">requires Rust</a>. 
+Building [requires Rust](https://www.rust-lang.org/tools/install) 1.88 or newer.
 
 ```bash
 git clone https://github.com/tolkit/gff-stats
 cd gff-stats
-cargo build --release
-# ./target/release/gff-stats is the executable
-# or
-cargo install --path .
-# to put gff-stats in your path
+cargo install --path .   # or: cargo build --release; ./target/release/gff-stats
 ```
 
 ## Usage
 
-### `gff-stats -h`
+```bash
+# one row per transcript (spliced CDS)
+gff-stats stat -s -g annotation.gff3.gz -f genome.fa.gz -o stats.tsv
+# one row per CDS line
+gff-stats stat -g annotation.gff3 -f genome.fa > per_cds.tsv
+# spliced CDS / proteins as FASTA
+gff-stats seq -s -g annotation.gff3 -f genome.fa -o cds.fa
+gff-stats seq -s -p -g annotation.gff3 -f genome.fa -o proteins.fa
+```
+
+```
+Usage: gff-stats stat [OPTIONS] --gff <GFF> --fasta <FASTA>
+
+Options:
+  -g, --gff <GFF>                GFF3 or GTF annotation (plain or gzipped; '-' for stdin)
+  -f, --fasta <FASTA>            Reference FASTA (plain, gzipped or bgzipped)
+  -s, --spliced                  Join the CDS lines of each transcript (spliced CDS) instead of treating each CDS line separately
+  -o, --output <OUTPUT>          Output file [default: stdout]
+  -t, --threads <THREADS>        Worker threads. Reading the FASTA is the bottleneck, so more than 2 rarely helps [default: 2]
+  -q, --quiet                    Do not print progress and the summary to stderr
+  -d, --degeneracy <DEGENERACY>  Codons used for the degenerate-site (GC4) columns [default: fourfold] [possible values: fourfold, sixfold]
+```
+
+`gff-stats seq` takes the same `-g -f -s -o -t -q` options plus `-p/--protein`.
+
+Output is written in FASTA order and, within a sequence, in GFF order; it is the same for
+any number of threads. A summary on stderr reports transcripts that were skipped (a CDS
+past the end of its sequence), GFF sequences missing from the FASTA, transcripts whose
+length is not a multiple of three, and transcripts with internal stop codons.
+
+## How CDS are assembled
+
+Only `CDS` features are used. They are grouped into transcripts by `Parent` (GFF3),
+`transcript_id` (GTF) or, when neither is present, their own `ID`; a CDS with several
+parents (`Parent=t1,t2`) belongs to each. Grouping does not depend on line order, so
+Ensembl, NCBI, BRAKER and GTF files all work, sorted or not. Segments are joined in
+transcription order (descending coordinates on the minus strand, then reverse
+complemented), and codons are read from the offset given by the phase of the 5'-most
+segment. In per-CDS mode each segment is oriented and phased on its own. Bases outside
+complete codons (the 5' phase offset and any trailing partial codon) count towards the
+whole-CDS statistics but not towards codon-position statistics.
+
+Soft-masked (lower-case) bases are counted like upper-case ones. `seq` keeps the case of
+the genome and, like `gffread -x`, starts each sequence at its first complete codon (the
+5' phase bases are dropped), so nucleotide and protein records correspond codon for codon.
+Translations use the standard genetic code, `X` for codons with ambiguous bases, and drop
+one terminal stop.
+
+## Output columns (`stat`)
+
+All fractions use A+C+G+T as the denominator (ambiguous bases excluded) and are printed
+with six decimals, or `NA` when undefined (for example GC4 of a CDS with no four-fold
+codons). Skews are (G−C)/(G+C) and (A−T)/(A+T).
+
+| column | meaning |
+|---|---|
+| `fasta_id` | sequence ID |
+| `attr_id` | transcript ID (the CDS `Parent`) |
+| `start`, `end` | 1-based, inclusive; for a spliced transcript the outermost CDS coordinates |
+| `four_fold_deg_gc_per`, `_at_per`, `_gc_skew`, `_at_skew` | third positions of four-fold degenerate codons (`six_fold_deg_*` with `-d sixfold`) |
+| `gc_per`, `at_per`, `gc_skew`, `at_skew` | the whole CDS |
+| `gc3_per`, `at3_per`, `gc3_skew`, `at3_skew` | third codon positions |
+| `strand` | `+`, `-` or `.` |
+| `n_cds` | CDS segments joined (1 in per-CDS mode) |
+| `cds_len` | length in bases |
+| `n_codons` | complete codons read |
+| `gc1_per`, `gc2_per` | first and second codon positions |
+| `n_four_fold` | four-fold codons (the GC4 denominator; `n_six_fold` with `-d sixfold`) |
+| `internal_stops` | stop codons before the last codon (standard code) |
+
+The first 16 columns are in the same order as in earlier versions.
+
+## GC3 in windows
+
+`calculate_GC3_per_window.py` averages GC3 (weighted by CDS length) in non-overlapping
+windows and per chromosome, from a `stat -s` table and a FASTA index:
 
 ```bash
-GFF(3) stats 0.2.2
-Max Brown <mb39@sanger.ac.uk>
-Extract GFF3 regions from a reference fasta and compute statistics on them.
-
-USAGE:
-    gff-stats [SUBCOMMAND]
-
-OPTIONS:
-    -h, --help       Print help information
-    -V, --version    Print version information
-
-SUBCOMMANDS:
-    help    Print this message or the help of the given subcommand(s)
-    seq     Extract CDS regions to fasta format. Printed to stdout.
-    stat    Compute statistics on CDS regions
+python3 calculate_GC3_per_window.py -i genome.fa.fai -s stats.tsv -w 100000 -o prefix
 ```
 
-### `gff-stats stat -h`
+## Changes in 0.3.0
 
-```bash
-gff-stats-stat 0.2.2
-Compute statistics on CDS regions
+This version is a rewrite. It uses about 250 times less CPU than 0.2 (0.6 instead of
+148 CPU-seconds for per-CDS stats on the *Vanessa cardui* Ensembl annotation), and its spliced CDS and
+proteins are identical to `gffread -x`/`-y` on that annotation, including when 5' phases
+are non-zero. It fixes several bugs
+in 0.2:
 
-USAGE:
-    gff-stats stat [OPTIONS] --gff <gff> --fasta <fasta>
+- Spliced mode grouped consecutive CDS lines by `ID`, so it panicked on files whose
+  exons have no `ID` (Ensembl), split each CDS into its own "transcript" when CDS IDs
+  are unique per segment (BRAKER), and dropped the last transcript of the file. It
+  ignored phase and reported start > end on the minus strand.
+- Per-CDS mode trimmed the phase and the partial codon from the wrong end of minus-strand
+  CDS, putting GC3 and GC4 out of frame for about half of minus-strand segments.
+- Whole-CDS GC ignored soft-masked bases but kept them in the denominator.
+- GC3 was reported as 0 instead of NA when it could not be computed.
 
-OPTIONS:
-    -d, --degeneracy <degeneracy>    Calculate statistics on four-fold or six-fold (in addition to
-                                     four-fold) degenerate codon sites. [default: fourfold]
-                                     [possible values: fourfold, sixfold]
-    -f, --fasta <fasta>              The reference fasta file.
-    -g, --gff <gff>                  The input gff file.
-    -h, --help                       Print help information
-    -o, --output <output>            Output filename for the TSV (without extension). [default: gff-
-                                     stat]
-    -p, --spliced                    Compute stats on spliced CDS sequences?
-    -V, --version                    Print version information
-```
+The command line also changed:
 
-### `gff-stats seq -h` 
-
-Cross testing with `gffread`:
-
-```bash
-# -x outputs spliced fastas
-gffread -g ./tests/test_fasta.fna ./tests/test_gff.gff -x ./tests/test_gffread_x.fa
-# equivalent to:
-gff-stats seq -f ./tests/test_fasta.fna -g ./tests/test_gff.gff -s
-# -y outputs spliced protein fastas
-gffread -g ./tests/test_fasta.fna ./tests/test_gff.gff -y ./tests/test_gffread_y.fa
-# equivalent to:
-gff-stats seq -f ./tests/test_fasta.fna -g ./tests/test_gff.gff -sp
-```
-
-```bash 
-gff-stats-seq 0.2.2
-Extract CDS regions to fasta format. Printed to stdout.
-
-USAGE:
-    gff-stats seq [OPTIONS] --gff <gff> --fasta <fasta>
-
-OPTIONS:
-    -f, --fasta <fasta>      The reference fasta file.
-    -g, --gff <gff>          The input gff file.
-    -h, --help               Print help information
-    -o, --output <output>    Output filename for the fasta (without extension). [default: gff-stat]
-    -p, --protein            Save the extracted CDS fasta sequences as a translated protein?
-    -s, --spliced            Save the spliced extracted CDS fasta sequences?
-    -V, --version            Print version information
-```
-
-The output of gff-stats can be used to calcualate average GC3 percent in non-overlapping sliding windows of a user-defined size (e.g. 100 kb). While either mode of gff-stats stat can be used as the input to this script, using the 'spliced' option is the quickest.
-
-### `Calculate_GC3_per_window.py -h` 
-
-```bash options:
-  -h, --help            show this help message and exit
-  -i INDEX, --index INDEX
-                        Index file for the genome
-  -s STATS, --stats STATS
-                        Stats file generated by gff-stats stat
-  -w WINDOW_SIZE, --window_size WINDOW_SIZE
-                        Window size (in bases)
-  -o OUTPUT, --output OUTPUT
-                        Output filename for the TSV (without extension)
-```
-
-### Docs
-
-<p align="center">
-    <b>
-        <a href="https://tolkit.github.io/gff-stats/">API documentation</a>
-    </b>
-</p>
+- `-o` is now an output file and output goes to stdout by default. Before, `-o` was a
+  prefix inside a fixed `./gff-stats/` directory, and `seq -o` was ignored.
+- `seq` headers are now `>transcript_id seqid:start-end(strand)` (per-CDS mode:
+  `>transcript_id_cdsN ...`, numbered 5' to 3'), so the first word is a unique ID.
+- `attr_id` is the transcript ID in both modes, and eight columns were appended to the table.
+- The column `gc3_sker` was renamed `gc3_skew`.

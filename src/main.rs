@@ -1,86 +1,227 @@
-use anyhow::Result;
-use clap::{arg, crate_version, value_parser, ArgMatches, Command};
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
 
-use gff_stats::seq;
-use gff_stats::stat;
-use gff_stats::Degeneracy;
+use gff_stats::run::{self, SeqOptions, StatOptions, Summary};
+use gff_stats::{gff, io, Degeneracy};
 
-fn main() -> Result<()> {
-    // command line options
-    let matches = Command::new("GFF(3) stats")
-        .bin_name("gff-stats")
-        .arg_required_else_help(true)
-        .version(crate_version!())
-        .author("Max Brown <mb39@sanger.ac.uk>")
-        .about("Extract GFF3 regions from a reference fasta and compute statistics on them.")
-        .subcommand(
-            Command::new("stat")
-                .about("Compute statistics on CDS regions.")
-                .arg_required_else_help(true)
-                .arg(
-                    arg!(-g --gff <GFF> "The input GFF file")
-                        .required(true)
-                        .value_parser(value_parser!(PathBuf)),
-                )
-                .arg(arg!(-f --fasta <FASTA> "The reference fasta file")
-                    .required(true)
-                    .value_parser(value_parser!(PathBuf))
-                )
-                .arg(
-                    arg!(-d --degeneracy [DEGENERACY] "Calculate statistics on four-fold or six-fold (in addition to four-fold) degenerate codon sites.")
-                        .default_value("fourfold")
-                        .value_parser(value_parser!(Degeneracy)),
-                )
-                .arg(
-                    arg!(-s --spliced "Compute stats on spliced CDS sequences?")
-                        .action(clap::ArgAction::SetTrue)
-                )
-                .arg(
-                    arg!(-o --output [FILE])
-                        .default_value("gff-stat")
-                        .help("Output filename for the TSV (without extension)."),
-                ),
-        )
-        .subcommand(
-            Command::new("seq")
-                .about("Extract CDS regions to fasta format. Printed to stdout.")
-                .arg(
-                    arg!(-g --gff <GFF> "The input GFF file")
-                        .required(true)
-                        .value_parser(value_parser!(PathBuf))
-                )
-                .arg(arg!(-f --fasta <FASTA> "The reference fasta file")
-                    .required(true)
-                    .value_parser(value_parser!(PathBuf))
-                )
-                .arg(
-                    arg!(-s --spliced "Compute stats on spliced CDS sequences?")
-                        .action(clap::ArgAction::SetTrue)
-                )
-                .arg(
-                    arg!(-p --protein "Save the extracted CDS fasta sequences as a translated protein?")
-                        .action(clap::ArgAction::SetTrue)
-                )
-                .arg(
-                    arg!(-o --output [FILE])
-                        .default_value("gff-stat")
-                        .help("Output filename for the fasta (without extension)."),
-                ),
-        )
-        .get_matches();
+/// Extract CDS regions defined in a GFF3/GTF file from a reference FASTA and
+/// compute composition statistics on them.
+#[derive(Parser)]
+#[command(name = "gff-stats", version, author, arg_required_else_help = true)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
 
-    let subcommand = matches.subcommand();
+#[derive(Subcommand)]
+enum Cmd {
+    /// Compute GC, GC1/2/3, GC4 and skew statistics on CDS regions (TSV).
+    Stat {
+        #[command(flatten)]
+        common: Common,
+        /// Codons used for the degenerate-site (GC4) columns: the 32 four-fold
+        /// codons, or those plus the two-fold codons of six-fold amino acids
+        /// (Leu, Ser, Arg).
+        #[arg(short, long, value_enum, default_value_t = Deg::Fourfold)]
+        degeneracy: Deg,
+    },
+    /// Extract CDS regions as FASTA (nucleotide or protein).
+    Seq {
+        #[command(flatten)]
+        common: Common,
+        /// Translate (standard code, in the annotated frame; a terminal stop is removed).
+        #[arg(short, long)]
+        protein: bool,
+    },
+}
 
-    match subcommand {
-        Some(("stat", matches)) => {
-            stat::calculate_stats(matches)?;
+#[derive(Args)]
+struct Common {
+    /// GFF3 or GTF annotation (plain or gzipped; '-' for stdin).
+    #[arg(short, long)]
+    gff: PathBuf,
+    /// Reference FASTA (plain, gzipped or bgzipped).
+    #[arg(short, long)]
+    fasta: PathBuf,
+    /// Join the CDS lines of each transcript (spliced CDS) instead of treating each CDS line separately.
+    #[arg(short, long)]
+    spliced: bool,
+    /// Output file [default: stdout].
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Worker threads. Reading the FASTA is the bottleneck, so more than 2 rarely helps.
+    #[arg(short = 't', long, default_value_t = 2)]
+    threads: usize,
+    /// Do not print progress and the summary to stderr.
+    #[arg(short, long)]
+    quiet: bool,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum Deg {
+    Fourfold,
+    Sixfold,
+}
+
+impl From<Deg> for Degeneracy {
+    fn from(d: Deg) -> Self {
+        match d {
+            Deg::Fourfold => Degeneracy::Fourfold,
+            Deg::Sixfold => Degeneracy::Sixfold,
         }
-        Some(("seq", matches)) => {
-            seq::generate_seqs(matches)?;
-        }
-        _ => unreachable!("Should never reach here."),
     }
+}
 
+fn load(c: &Common) -> Result<gff::Annotation> {
+    let t = Instant::now();
+    let ann =
+        gff::parse(io::open(&c.gff)?).with_context(|| format!("parsing {}", c.gff.display()))?;
+    if !c.quiet {
+        let r = &ann.report;
+        eprintln!(
+            "[+]\tGFF: {} CDS lines -> {} transcripts on {} sequences ({:.2}s)",
+            r.cds_lines,
+            ann.transcripts.len(),
+            ann.seqids.len(),
+            t.elapsed().as_secs_f64()
+        );
+        if r.unnamed > 0 {
+            eprintln!("[-]\t{} CDS lines had no Parent/transcript_id/ID; each is its own transcript, named seqid:start-end", r.unnamed);
+        }
+        if r.unknown_strand > 0 {
+            eprintln!(
+                "[-]\t{} CDS lines have no strand; treated as '+'",
+                r.unknown_strand
+            );
+        }
+        if r.multi_parent > 0 {
+            eprintln!(
+                "[-]\t{} CDS lines have several parents; counted once per parent",
+                r.multi_parent
+            );
+        }
+        if r.split_ids > 0 {
+            eprintln!("[-]\t{} parent IDs occur on more than one sequence/strand; kept as separate transcripts", r.split_ids);
+        }
+    }
+    if ann.transcripts.is_empty() {
+        eprintln!("[-]\tNo CDS features found in {}", c.gff.display());
+    }
+    Ok(ann)
+}
+
+fn report(s: &Summary, spliced: bool, what: &str, t: Instant) {
+    eprintln!(
+        "[+]\tWrote {} {} for {} transcripts ({:.2}s)",
+        s.records,
+        what,
+        s.transcripts,
+        t.elapsed().as_secs_f64()
+    );
+    if s.out_of_bounds > 0 {
+        eprintln!(
+            "[-]\t{} transcripts skipped: a CDS extends past the end of its sequence",
+            s.out_of_bounds
+        );
+    }
+    if spliced && s.not_mod3 > 0 {
+        eprintln!(
+            "[-]\t{} transcripts have a CDS length (after the 5' phase) that is not a multiple of 3; codon statistics use complete codons only",
+            s.not_mod3
+        );
+    }
+    if s.internal_stops > 0 {
+        eprintln!(
+            "[-]\t{} transcripts contain internal stop codons (standard code)",
+            s.internal_stops
+        );
+    }
+    if !s.missing.is_empty() {
+        let n: usize = s.missing.iter().map(|m| m.1).sum();
+        let names: Vec<&str> = s.missing.iter().take(5).map(|m| m.0.as_str()).collect();
+        eprintln!(
+            "[-]\t{} GFF sequences ({} transcripts) not found in the FASTA, e.g. {}",
+            s.missing.len(),
+            n,
+            names.join(", ")
+        );
+    }
+    if s.duplicate_records > 0 {
+        eprintln!(
+            "[-]\t{} duplicate FASTA records ignored (first one used)",
+            s.duplicate_records
+        );
+    }
+}
+
+fn main() -> ExitCode {
+    match real_main() {
+        Ok(()) => ExitCode::SUCCESS,
+        // e.g. `gff-stats seq ... | head`
+        Err(e)
+            if e.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+            }) =>
+        {
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("[-]\tError: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Fail when the GFF had transcripts but none could be matched to the FASTA.
+fn check_matched(ann: &gff::Annotation, s: &Summary) -> Result<()> {
+    if !ann.transcripts.is_empty() && s.transcripts == 0 && s.out_of_bounds == 0 {
+        bail!(
+            "none of the {} GFF sequence names (e.g. '{}') matched a FASTA record ID",
+            ann.seqids.len(),
+            ann.seqids[0]
+        );
+    }
+    Ok(())
+}
+
+fn real_main() -> Result<()> {
+    let cli = Cli::parse();
+    let t = Instant::now();
+    match cli.cmd {
+        Cmd::Stat { common, degeneracy } => {
+            let ann = load(&common)?;
+            let fasta = io::open(&common.fasta)?;
+            let mut out = io::create(common.output.as_deref())?;
+            let opts = StatOptions {
+                spliced: common.spliced,
+                degeneracy: degeneracy.into(),
+                threads: common.threads,
+            };
+            let s = run::stat(&ann, fasta, &opts, &mut out)?;
+            if !common.quiet {
+                report(&s, common.spliced, "rows", t);
+            }
+            check_matched(&ann, &s)?;
+        }
+        Cmd::Seq { common, protein } => {
+            let ann = load(&common)?;
+            let fasta = io::open(&common.fasta)?;
+            let mut out = io::create(common.output.as_deref())?;
+            let opts = SeqOptions {
+                spliced: common.spliced,
+                protein,
+                threads: common.threads,
+            };
+            let s = run::seq(&ann, fasta, &opts, &mut out)?;
+            if !common.quiet {
+                report(&s, common.spliced, "records", t);
+            }
+            check_matched(&ann, &s)?;
+        }
+    }
     Ok(())
 }

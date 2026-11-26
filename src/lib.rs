@@ -1,9 +1,20 @@
-/// Sequence based manipulations on a GFF3/fasta combination.
-pub mod seq;
-/// Statistical manipulations on a GFF3/fasta combination.
-pub mod stat;
-/// Utility functions used in other modules.
-pub mod utils;
+//! Extract coding sequences from a GFF3/GTF + FASTA pair and compute
+//! codon-position composition statistics on them.
+//!
+//! The GFF is read once ([`gff::parse`]), the FASTA is streamed once, and each
+//! sequence's transcripts are processed on a worker thread ([`run`]).
 
-/// For easier access to degeneracy enum
-pub use utils::Degeneracy;
+/// Nucleotide lookup tables, reverse complement, translation.
+pub mod dna;
+/// Streaming FASTA reader.
+pub mod fasta;
+/// GFF3/GTF parsing into CDS-bearing transcripts.
+pub mod gff;
+/// Opening (optionally gzipped) inputs and outputs.
+pub mod io;
+/// The `stat` and `seq` pipelines.
+pub mod run;
+/// Composition statistics.
+pub mod stats;
+
+pub use stats::Degeneracy;
