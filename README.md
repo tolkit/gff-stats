@@ -137,6 +137,7 @@ codons). Skews are (G−C)/(G+C) and (A−T)/(A+T).
 | `enc_sun` | effective number of codons, Sun, Yang & Xia (2013) |
 | `enc_expected` | ENC expected from GC3s alone, 2 + s + 29/(s² + (1−s)²) (Wright 1990) |
 | `transl_table` | genetic code used for the transcript (NCBI table number) |
+| `sites_0fold`, `sites_2fold`, `sites_3fold`, `sites_4fold` | coding sites in each degeneracy class, in this transcript's own frame and genetic code (see `sites`); `sites_4fold` equals `n_four_fold` with the default `-d fourfold` |
 
 The first 16 columns are in the same order as in earlier versions.
 
@@ -262,13 +263,27 @@ codons are left out, because their frame or genetic code is probably wrong
 (`--keep-stops` uses them). This also keeps a mitogenome read with the wrong code out of
 the BED, and the stderr summary then suggests `--seq-table`.
 
+Per-transcript counts of each class are the last four columns of `stat`
+(`sites_0fold` … `sites_4fold`; `stat -s -l` for one isoform per gene), the denominators
+for per-gene πN/πS. They classify each transcript in its own frame, so for a gene that
+shares no coding bases with another gene they equal that gene's lines in `sites -l`.
+Where genes overlap, the BED gives the lowest class across them. Weighting each site by
+its share of synonymous changes, (k − 1)/3 for a k-fold site, gives synonymous and
+nonsynonymous site counts in the style of Nei & Gojobori (1986), with changes to stop
+codons counted as nonsynonymous:
+S = `sites_4fold` + ⅔ `sites_3fold` + ⅓ `sites_2fold` and
+N = `sites_0fold` + ⅔ `sites_2fold` + ⅓ `sites_3fold` (S + N = 3 × sense codons).
+
 On the *Vanessa cardui* Ensembl annotation (23,464 transcripts), `sites` classifies 20.96
 million coding sites in 2.8 s: 64.6% 0-fold, 19.1% 2-fold, 1.9% 3-fold and 14.4% 4-fold.
 The BED is byte-identical to that of an independent Python implementation. 194,909 sites
 lie in CDS of two or more genes, mostly long gene models spanning shorter ones on the
 same or the opposite strand (496 gene pairs share coding sites on opposite strands).
 126,535 sites differ in class between the CDS covering them, about half of them only
-between isoforms of one gene.
+between isoforms of one gene. With one isoform per gene, the `stat` counts equal the
+BED's for all 12,262 genes that share no coding sites. The other 1,003 genes (7.6%)
+share a median 22% of their coding sites with another gene, and 343 of them more than
+half.
 
 ## Genetic codes
 
@@ -352,8 +367,9 @@ The command line also changed:
   prefix inside a fixed `./gff-stats/` directory, and `seq -o` was ignored.
 - `seq` headers are now `>transcript_id gene=gene_id seqid:start-end(strand)` (per-CDS
   mode: `>transcript_id_cdsN ...`, numbered 5' to 3'), so the first word is a unique ID.
-- `attr_id` is the transcript ID in both modes, and 15 columns were appended to the
-  table, including `gene_id`, `longest`, the ENC columns and `transl_table`.
+- `attr_id` is the transcript ID in both modes, and 19 columns were appended to the
+  table, including `gene_id`, `longest`, the ENC columns, `transl_table` and the
+  site-class counts.
 - New `--longest` option (one isoform per gene), `summary` command (per-sequence and
   window summaries, replacing `calculate_GC3_per_window.py`), `codons` command (codon
   usage and RSCU tables), ENC/GC3s columns in `stat`, genetic code tables

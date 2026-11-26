@@ -221,6 +221,22 @@ impl CdsStats {
         c
     }
 
+    /// Sites in each degeneracy class of `code` (indexed 0, 2, 3, 4; see
+    /// [`GeneticCode::fold`]) over the complete sense codons, each classified in
+    /// this sequence's own frame.
+    pub fn site_classes(&self, code: &GeneticCode) -> [u64; 5] {
+        let mut n = [0u64; 5];
+        for (c, &k) in self.codons.iter().enumerate() {
+            if k == 0 || code.is_stop(c) {
+                continue;
+            }
+            for &f in &code.fold[c] {
+                n[f as usize] += k as u64;
+            }
+        }
+        n
+    }
+
     /// Third-position composition of the degenerate codons selected by `deg`.
     /// Its `acgt()` is the number of such codons.
     pub fn degenerate_third(&self, deg: Degeneracy, code: &GeneticCode) -> Composition {

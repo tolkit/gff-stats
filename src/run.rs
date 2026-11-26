@@ -351,6 +351,10 @@ pub fn stat_header(deg: Degeneracy) -> String {
         "enc_sun",
         "enc_expected",
         "transl_table",
+        "sites_0fold",
+        "sites_2fold",
+        "sites_3fold",
+        "sites_4fold",
     ] {
         cols.push(s.into());
     }
@@ -418,6 +422,11 @@ fn stat_row(buf: &mut Vec<u8>, r: &Row, s: &CdsStats, deg: Degeneracy) {
     }
     buf.push(b'\t');
     push_uint(buf, code.id as u64);
+    let sites = s.site_classes(code);
+    for k in [0, 2, 3, 4] {
+        buf.push(b'\t');
+        push_uint(buf, sites[k]);
+    }
     buf.push(b'\n');
 }
 
@@ -763,7 +772,7 @@ chrI\t.\tCDS\t19\t27\t.\t+\t0\tParent=h2
     fn stat_rows() {
         let (lines, _) = stat_table(GFF, FA, true, false);
         assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0].len(), 31);
+        assert_eq!(lines[0].len(), 35);
         assert_eq!(lines[0][4], "four_fold_deg_gc_per");
         let t1 = &lines[1];
         assert_eq!(&t1[..4], ["chr1", "t1", "1", "19"]);
@@ -777,12 +786,27 @@ chrI\t.\tCDS\t19\t27\t.\t+\t0\tParent=h2
         assert_eq!(&t1[22..26], ["2", "0", "t1", "1"]);
         // synonymous codons GCC GGA TTA: GC3s 1/3; no two-fold amino acid, so
         // Wright's ENC is undefined; expected ENC 2 + 1/3 + 29/(1/9 + 4/9)
-        assert_eq!(&t1[26..], ["0.333333", "NA", "55.171429", "54.533333", "1"]);
+        assert_eq!(
+            &t1[26..31],
+            ["0.333333", "NA", "55.171429", "54.533333", "1"]
+        );
+        // site classes: ATG 000, GCC 004, GGA 004, TTA 202 (TAA has none)
+        assert_eq!(&t1[31..], ["8", "2", "0", "2"]);
+        assert_eq!(t1[22], t1[34]); // four-fold sites = four-fold codons
         let t2 = &lines[2];
         assert_eq!(&t2[..4], ["chr1", "t2", "21", "36"]);
         assert_eq!(&t2[16..20], ["-", "2", "12", "3"]);
         // chr2: ATG AAA TGA, no four-fold codons -> NA
         assert_eq!(lines[3][4], "NA");
+    }
+
+    #[test]
+    fn site_classes_per_cds_line() {
+        let (lines, _) = stat_table(GFF, FA, false, false);
+        // t1 per CDS line: ATG GCC, then GGA TTA TAA
+        assert_eq!(&lines[1][1..4], ["t1", "1", "6"]);
+        assert_eq!(&lines[1][31..], ["5", "0", "0", "1"]);
+        assert_eq!(&lines[2][31..], ["3", "2", "0", "1"]);
     }
 
     #[test]
@@ -916,6 +940,13 @@ MT2\t.\tCDS\t1\t15\t.\t+\t0\tParent=v;transl_table=2
                 ("0".into(), "5".into()),
                 ("1".into(), "2".into())
             ]
+        );
+        // site classes follow the code: AGA is Arg (2-fold first and third
+        // positions) in 1, four-fold Ser in 5, a stop in 2; ATR Met and TGR Trp
+        // give 2-fold third positions in 2 and 5
+        assert_eq!(
+            rows.iter().map(|r| r[31..].join(",")).collect::<Vec<_>>(),
+            ["7,2,0,0", "8,3,0,1", "6,3,0,0"]
         );
         // an unsupported table is an error
         assert!(Codes::new(&ann, 7, &[]).is_err());
