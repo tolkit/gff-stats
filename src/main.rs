@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use gff_stats::run::{self, Codes, SeqOptions, StatOptions, Summary};
+use gff_stats::sites::{self, SiteOptions};
 use gff_stats::summary::{self, SummaryOptions};
 use gff_stats::usage::{self, CodonOptions, GroupBy};
 use gff_stats::{gff, io, Degeneracy};
@@ -63,6 +64,35 @@ enum Cmd {
         /// Pool codon counts over the whole genome, per sequence, or per gene.
         #[arg(short, long, value_enum, default_value_t = By::Genome)]
         by: By,
+    },
+    /// Degeneracy class (0-, 2-, 3- or 4-fold) of every coding site, as BED.
+    ///
+    /// Each position of each complete sense codon is classified by how many of the
+    /// four bases there keep the amino acid, in the transcript's genetic code. A
+    /// base covered by several CDS (isoforms, overlapping genes on either strand) is
+    /// written once with the lowest class, so it is four-fold only if four-fold in
+    /// every frame covering it. Columns: seqid, start (0-based), end, gene(s),
+    /// class, strand ('.' if CDS on both strands cover it). Transcripts with
+    /// internal stop codons are left out.
+    Sites {
+        #[command(flatten)]
+        common: Common,
+        /// Classes to write, e.g. --fold 0,4 [default: 0,2,3,4].
+        #[arg(long, value_delimiter = ',', value_parser = ["0", "2", "3", "4"])]
+        fold: Vec<String>,
+        /// Only use the isoform --longest keeps for each gene (see `stat`).
+        #[arg(short, long)]
+        longest: bool,
+        /// Merge adjacent sites with the same class, gene(s) and strand into one interval.
+        #[arg(short, long)]
+        merge: bool,
+        /// Leave out sites whose class differs between the CDS covering them,
+        /// instead of writing the lowest class.
+        #[arg(long)]
+        drop_conflicts: bool,
+        /// Also use transcripts with internal stop codons.
+        #[arg(long)]
+        keep_stops: bool,
     },
 }
 
@@ -393,6 +423,72 @@ fn real_main() -> Result<()> {
                 report(&s, false, true, "rows", t);
             }
             check_matched(&ann, &s)?;
+        }
+        Cmd::Sites {
+            common,
+            fold,
+            longest,
+            merge,
+            drop_conflicts,
+            keep_stops,
+        } => {
+            let ann = load(&common)?;
+            let fasta = io::open(&common.fasta)?;
+            let mut out = io::create(common.output.as_deref())?;
+            let mut folds = [fold.is_empty(); 5];
+            for f in &fold {
+                folds[f.parse::<usize>()?] = true;
+            }
+            folds[1] = false;
+            let opts = SiteOptions {
+                folds,
+                longest,
+                keep_stops,
+                drop_conflicts,
+                merge,
+                codes: codes(&ann, &common)?,
+                threads: common.threads,
+            };
+            let (mut s, c) = sites::sites(&ann, fasta, &opts, &mut out)?;
+            let stops = std::mem::take(&mut s.internal_stops);
+            if !common.quiet {
+                report(&s, false, longest, "BED lines", t);
+                let n = &c.classified;
+                eprintln!(
+                    "[+]\tCoding sites: {} 0-fold, {} 2-fold, {} 3-fold, {} 4-fold; {} written",
+                    n[0],
+                    n[2],
+                    n[3],
+                    n[4],
+                    c.written.iter().sum::<u64>()
+                );
+                if c.shared > 0 {
+                    eprintln!("[+]\t{} sites are in CDS of more than one gene", c.shared);
+                }
+                if c.conflicts > 0 {
+                    eprintln!(
+                        "[-]\t{} sites have different classes in different CDS covering them; {}",
+                        c.conflicts,
+                        if drop_conflicts {
+                            "left out (--drop-conflicts)"
+                        } else {
+                            "the lowest was written (--drop-conflicts leaves them out)"
+                        }
+                    );
+                }
+                if c.stops_skipped > 0 {
+                    eprintln!(
+                        "[-]\t{} transcripts with internal stop codons were left out (--keep-stops uses them)",
+                        c.stops_skipped
+                    );
+                } else if stops > 0 {
+                    eprintln!("[-]\t{stops} transcripts with internal stop codons were used (--keep-stops)");
+                }
+            }
+            // transcripts left out for internal stops did match the FASTA
+            if c.stops_skipped == 0 {
+                check_matched(&ann, &s)?;
+            }
         }
     }
     Ok(())

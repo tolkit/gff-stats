@@ -12,6 +12,8 @@ sites (GC4), plus GC and AT skews.
 - `codons`: codon usage and RSCU tables for the genome, each sequence or each gene; `stat`
   also reports ENC (Wright's and Sun et al.'s) and GC3s per transcript.
 - `seq`: CDS or proteins as FASTA, optionally one intact isoform per gene (`--longest`).
+- `sites`: the degeneracy class (0-, 2-, 3- or 4-fold) of every coding site as BED, for
+  counting polymorphism or divergence at nonsynonymous and synonymous sites.
 
 The GFF is read once and the FASTA is streamed once, so a 430 Mb genome with 23,000
 transcripts takes about half a second. Both inputs may be gzipped or bgzipped.
@@ -41,6 +43,8 @@ gff-stats seq -s -g annotation.gff3 -f genome.fa -o cds.fa
 # per-chromosome and 100 kb window summaries
 gff-stats summary -g annotation.gff3 -f genome.fa -o per_chromosome.tsv
 gff-stats summary -w 100k -g annotation.gff3 -f genome.fa -o windows.tsv
+# 0-fold and 4-fold sites as BED
+gff-stats sites --fold 0,4 -g annotation.gff3 -f genome.fa -o sites.bed
 ```
 
 ```
@@ -60,7 +64,9 @@ Options:
   -h, --help                     Print help
 ```
 
-`gff-stats seq` takes the same `-g -f -s -l -o -t -q -T --seq-table` options plus `-p/--protein`.
+`gff-stats seq` takes the same `-g -f -s -l -o -t -q -T --seq-table` options plus `-p/--protein`;
+`gff-stats sites` takes `-g -f -l -o -t -q -T --seq-table` plus `--fold`, `-m/--merge`,
+`--drop-conflicts` and `--keep-stops`.
 
 Output is written in FASTA order and, within a sequence, in GFF order; it is the same for
 any number of threads. A summary on stderr reports transcripts that were skipped (a CDS
@@ -210,10 +216,64 @@ median ENC is 54.3 (Wright) and 52.9 (Sun). For genes under 100 codons, Wright's
 median rises to 60.1 while Sun's stays at 52.2. The two agree closely for genes of
 300 codons or more (r = 0.95), and 73% of genes lie below the GC3s expectation.
 
+## Degenerate sites (`sites`)
+
+```bash
+gff-stats sites -g annotation.gff3 -f genome.fa -o sites.bed              # every coding site
+gff-stats sites --fold 4 -g annotation.gff3 -f genome.fa -o fourfold.bed  # four-fold only
+gff-stats sites --fold 0,4 -m -g annotation.gff3 -f genome.fa -o 0_4.bed  # merged intervals
+```
+
+`sites` writes the degeneracy class of every coding site as BED, for counting
+polymorphism or divergence at 0-fold (nonsynonymous) and 4-fold (synonymous) sites:
+πN/πS, the site frequency spectra used to estimate the distribution of fitness effects,
+or McDonald–Kreitman tests. Each position of each complete sense codon is classified by
+how many of the four bases there encode the same amino acid in the transcript's genetic
+code: 0-fold (every change is nonsynonymous; a change to a stop codon counts as
+nonsynonymous), 2-fold, 3-fold (the third position of Ile ATH in the standard code) or
+4-fold. In the standard code the 183 positions of the 61 sense codons are 116 0-fold,
+32 2-fold (including the first positions of Leu TTR/CTR and Arg AGR/CGR), 3 3-fold and
+32 4-fold. The four-fold sites are exactly the third positions that GC4 counts.
+
+| column | |
+|---|---|
+| 1 `seqid` | sequence |
+| 2 `start`, 3 `end` | 0-based, half-open (one base per line unless `-m`) |
+| 4 `gene` | gene ID; comma-separated if CDS of several genes cover the site |
+| 5 `fold` | 0, 2, 3 or 4 |
+| 6 `strand` | `+` or `-`; `.` if CDS on both strands cover the site |
+
+A header line starting with `#` names the columns; bedtools and bcftools skip it. Lines
+are sorted by position within each sequence, and sequences are in FASTA order.
+`--fold 0,4` writes only those classes, and `-m/--merge` joins adjacent sites with the
+same class, gene(s) and strand into one interval.
+
+The BED describes genomic sites, not transcripts. A base covered by several CDS
+(isoforms of one gene, or genes that overlap on either strand) is written once, with the
+lowest class any of them gives it, so a site is four-fold only if it is four-fold in
+every reading frame that covers it. `--drop-conflicts` leaves out sites whose classes
+disagree instead; the stderr summary counts them, and the sites shared by more than one
+gene. All isoforms are used by default, so a base that is coding in any isoform is
+included; `--longest` uses one isoform per gene.
+
+Some bases get no class: the 5' phase bases and any trailing partial codon, codons
+containing N or other ambiguity codes, and stop codons. Transcripts with internal stop
+codons are left out, because their frame or genetic code is probably wrong
+(`--keep-stops` uses them). This also keeps a mitogenome read with the wrong code out of
+the BED, and the stderr summary then suggests `--seq-table`.
+
+On the *Vanessa cardui* Ensembl annotation (23,464 transcripts), `sites` classifies 20.96
+million coding sites in 2.8 s: 64.6% 0-fold, 19.1% 2-fold, 1.9% 3-fold and 14.4% 4-fold.
+The BED is byte-identical to that of an independent Python implementation. 194,909 sites
+lie in CDS of two or more genes, mostly long gene models spanning shorter ones on the
+same or the opposite strand (496 gene pairs share coding sites on opposite strands).
+126,535 sites differ in class between the CDS covering them, about half of them only
+between isoforms of one gene.
+
 ## Genetic codes
 
-Translation, stop codons, the four-fold and six-fold site sets, GC3s, both ENCs and
-RSCU all follow each transcript's genetic code. The code is chosen per transcript, in
+Translation, stop codons, the four-fold and six-fold site sets, the site classes of
+`sites`, GC3s, both ENCs and RSCU all follow each transcript's genetic code. The code is chosen per transcript, in
 this order:
 
 1. `--seq-table SEQ=N` for the transcript's sequence (repeatable or comma-separated, e.g.
@@ -296,6 +356,7 @@ The command line also changed:
   table, including `gene_id`, `longest`, the ENC columns and `transl_table`.
 - New `--longest` option (one isoform per gene), `summary` command (per-sequence and
   window summaries, replacing `calculate_GC3_per_window.py`), `codons` command (codon
-  usage and RSCU tables), ENC/GC3s columns in `stat`, and genetic code tables
-  (`-T`, `--seq-table`, `transl_table` attributes).
+  usage and RSCU tables), ENC/GC3s columns in `stat`, genetic code tables
+  (`-T`, `--seq-table`, `transl_table` attributes), and `sites` command (0-, 2-, 3- and
+  4-fold sites as BED).
 - The column `gc3_sker` was renamed `gc3_skew`.

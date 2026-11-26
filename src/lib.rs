@@ -14,6 +14,8 @@ pub mod gff;
 pub mod io;
 /// The `stat` and `seq` pipelines.
 pub mod run;
+/// Per-site degeneracy (0-, 2-, 3-, 4-fold) as BED.
+pub mod sites;
 /// Composition statistics.
 pub mod stats;
 /// Per-sequence and per-window summaries.

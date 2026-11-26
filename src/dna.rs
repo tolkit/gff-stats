@@ -108,6 +108,11 @@ pub struct GeneticCode {
     pub fourfold: [bool; 64],
     /// Four-fold codons plus all codons of amino acids with six or more codons.
     pub sixfold: [bool; 64],
+    /// Degeneracy class of each position (0-2) of each sense codon: 4 when all
+    /// four bases there give the same amino acid, 3 or 2 when three or two do, 0
+    /// when every change is nonsynonymous (a change to a stop is nonsynonymous).
+    /// Zero for stop codons, which have no class.
+    pub fold: [[u8; 3]; 64],
     /// Sense codons grouped by amino acid.
     pub amino_acids: Vec<Vec<usize>>,
     /// Sense codons grouped by amino acid and first two bases: six-fold amino
@@ -137,6 +142,20 @@ impl GeneticCode {
         for c in 0..64 {
             sixfold[c] = fourfold[c] || (aa[c] != b'*' && degeneracy[c] >= 6);
         }
+        let mut fold = [[0u8; 3]; 64];
+        for c in 0..64 {
+            if aa[c] == b'*' {
+                continue;
+            }
+            for (p, f) in fold[c].iter_mut().enumerate() {
+                let shift = 4 - 2 * p;
+                let others = c & !(3 << shift);
+                let same = (0..4)
+                    .filter(|&b| aa[others | (b << shift)] == aa[c])
+                    .count();
+                *f = if same == 1 { 0 } else { same as u8 };
+            }
+        }
         let mut amino_acids: Vec<(u8, Vec<usize>)> = Vec::new();
         let mut families: Vec<((u8, usize), Vec<usize>)> = Vec::new();
         for (c, &a) in aa.iter().enumerate() {
@@ -159,6 +178,7 @@ impl GeneticCode {
             degeneracy,
             fourfold,
             sixfold,
+            fold,
             amino_acids: amino_acids.into_iter().map(|x| x.1).collect(),
             families: families.into_iter().map(|x| x.1).collect(),
             n_sense: aa.iter().filter(|&&a| a != b'*').count(),
@@ -300,6 +320,42 @@ mod tests {
         s.sort();
         let got: Vec<usize> = (0..64).filter(|&c| code.sixfold[c]).collect();
         assert_eq!(s, got);
+    }
+
+    #[test]
+    fn site_degeneracy_classes() {
+        let code = standard_code();
+        let f = |s: &str| code.fold[idx(s)];
+        // 183 sites of the 61 sense codons: 32 four-fold (third positions of the
+        // eight four-fold boxes), 3 three-fold (Ile), 32 two-fold (24 third
+        // positions, 8 first positions of Leu TTR/CTR and Arg AGR/CGR), 116 zero-fold
+        let mut n = [0; 5];
+        for c in (0..64).filter(|&c| !code.is_stop(c)) {
+            for p in 0..3 {
+                n[code.fold[c][p] as usize] += 1;
+            }
+        }
+        assert_eq!(n, [116, 0, 32, 3, 32]);
+        assert_eq!(f("GCT"), [0, 0, 4]);
+        assert_eq!(f("ATA"), [0, 0, 3]);
+        assert_eq!(f("ATG"), [0, 0, 0]);
+        assert_eq!(f("TGG"), [0, 0, 0]);
+        assert_eq!(f("TAT"), [0, 0, 2]); // TAA, TAG are stops
+        assert_eq!(f("TTA"), [2, 0, 2]); // CTA Leu; TTG Leu
+        assert_eq!(f("CTA"), [2, 0, 4]);
+        assert_eq!(f("AGA"), [2, 0, 2]);
+        assert_eq!(f("TAA"), [0, 0, 0]);
+        // the third position is four-fold exactly for the `fourfold` codons
+        for c in 0..64 {
+            assert_eq!(code.fold[c][2] == 4, code.fourfold[c]);
+        }
+        // vertebrate mitochondria: ATR Met, TGR Trp, AGR stops
+        let vert = genetic_code(2).unwrap();
+        assert_eq!(vert.fold[idx("ATA")], [0, 0, 2]);
+        assert_eq!(vert.fold[idx("TGG")], [0, 0, 2]);
+        assert_eq!(vert.fold[idx("AGT")], [0, 0, 2]);
+        // invertebrate mitochondria: AGN Ser is a four-fold box
+        assert_eq!(genetic_code(5).unwrap().fold[idx("AGT")], [0, 0, 4]);
     }
 
     #[test]

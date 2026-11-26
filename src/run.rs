@@ -44,6 +44,9 @@ pub struct Summary {
     pub stop_heavy: Vec<(String, usize, usize, u8)>,
 }
 
+/// Sequences flagged by [`note_stops`].
+pub(crate) type StopHeavy = Mutex<Vec<(String, usize, usize, u8)>>;
+
 #[derive(Default)]
 struct Tally {
     transcripts: AtomicUsize,
@@ -53,7 +56,7 @@ struct Tally {
     internal_stops: AtomicUsize,
     genes: AtomicUsize,
     longest_overrides: AtomicUsize,
-    stop_heavy: Mutex<Vec<(String, usize, usize, u8)>>,
+    stop_heavy: StopHeavy,
 }
 
 impl Tally {
@@ -180,9 +183,15 @@ fn finish(mut s: Summary, t: Tally) -> Summary {
 
 /// Note a sequence where most transcripts have internal stops: probably a
 /// mitochondrial or other sequence that needs a different genetic code.
-fn note_stops(t: &Tally, seqid: &str, stops: usize, done: usize, code: &GeneticCode) {
+pub(crate) fn note_stops(
+    heavy: &StopHeavy,
+    seqid: &str,
+    stops: usize,
+    done: usize,
+    code: &GeneticCode,
+) {
     if done >= 3 && 2 * stops > done {
-        t.stop_heavy
+        heavy
             .lock()
             .unwrap()
             .push((seqid.to_string(), stops, done, code.id));
@@ -477,7 +486,7 @@ where
                 }
             }
             if let Some(code) = last_code {
-                note_stops(&tally, seqid, stops, done, code);
+                note_stops(&tally.stop_heavy, seqid, stops, done, code);
             }
             Tally::add(&tally.transcripts, done);
             Tally::add(&tally.records, rows);
@@ -628,7 +637,7 @@ where
                 }
             }
             if let (Some(code), true) = (last_code, opts.protein) {
-                note_stops(&tally, seqid, stops, done, code);
+                note_stops(&tally.stop_heavy, seqid, stops, done, code);
             }
             Tally::add(&tally.transcripts, done);
             Tally::add(&tally.records, recs);
