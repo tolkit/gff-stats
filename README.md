@@ -49,15 +49,18 @@ Usage: gff-stats stat [OPTIONS] --gff <GFF> --fasta <FASTA>
 Options:
   -g, --gff <GFF>                GFF3 or GTF annotation (plain or gzipped; '-' for stdin)
   -f, --fasta <FASTA>            Reference FASTA (plain, gzipped or bgzipped)
-  -s, --spliced                  Join the CDS lines of each transcript (spliced CDS) instead of treating each CDS line separately
-  -l, --longest                  Keep one isoform per gene: the longest CDS among isoforms with no internal stop codons and a whole number of codons (the longest overall if none qualifies)
   -o, --output <OUTPUT>          Output file [default: stdout]
   -t, --threads <THREADS>        Worker threads. Reading the FASTA is the bottleneck, so more than 2 rarely helps [default: 2]
   -q, --quiet                    Do not print progress and the summary to stderr
-  -d, --degeneracy <DEGENERACY>  Codons used for the degenerate-site (GC4) columns [default: fourfold] [possible values: fourfold, sixfold]
+  -T, --table <TABLE>            Genetic code (NCBI translation table): 1 standard, 2 vertebrate mitochondrial, 4 mould/protozoan mitochondrial and Mycoplasma, 5 invertebrate mitochondrial, 9 echinoderm/flatworm mitochondrial, 11 bacterial/archaeal/plastid, ... [default: 1]
+      --seq-table <SEQ=N>        Genetic code for one sequence, e.g. MT=5 (repeatable or comma-separated). Takes precedence over transl_table=N attributes on CDS lines, which in turn take precedence over --table
+  -s, --spliced                  Join the CDS lines of each transcript (spliced CDS) instead of treating each CDS line separately
+  -l, --longest                  Keep one isoform per gene: the longest CDS among isoforms with no internal stop codons and a whole number of codons (the longest overall if none qualifies)
+  -d, --degeneracy <DEGENERACY>  Codons used for the degenerate-site (GC4) columns: four-fold degenerate codons, or those plus the other codons of amino acids with six or more codons (Leu, Ser, Arg in the standard code) [default: fourfold] [possible values: fourfold, sixfold]
+  -h, --help                     Print help
 ```
 
-`gff-stats seq` takes the same `-g -f -s -l -o -t -q` options plus `-p/--protein`.
+`gff-stats seq` takes the same `-g -f -s -l -o -t -q -T --seq-table` options plus `-p/--protein`.
 
 Output is written in FASTA order and, within a sequence, in GFF order; it is the same for
 any number of threads. A summary on stderr reports transcripts that were skipped (a CDS
@@ -97,8 +100,8 @@ whole-CDS statistics but not towards codon-position statistics.
 Soft-masked (lower-case) bases are counted like upper-case ones. `seq` keeps the case of
 the genome and, like `gffread -x`, starts each sequence at its first complete codon (the
 5' phase bases are dropped), so nucleotide and protein records correspond codon for codon.
-Translations use the standard genetic code, `X` for codons with ambiguous bases, and drop
-one terminal stop.
+Translations use the genetic code of each transcript (see below), `X` for codons with ambiguous bases, and drop
+one terminal stop. Start codons are translated literally (e.g. `TTG` as `L`, not `M`).
 
 ## Output columns (`stat`)
 
@@ -120,13 +123,14 @@ codons). Skews are (G−C)/(G+C) and (A−T)/(A+T).
 | `n_codons` | complete codons read |
 | `gc1_per`, `gc2_per` | first and second codon positions |
 | `n_four_fold` | four-fold codons (the GC4 denominator; `n_six_fold` with `-d sixfold`) |
-| `internal_stops` | stop codons before the last codon (standard code) |
+| `internal_stops` | stop codons before the last codon (in the transcript's genetic code) |
 | `gene_id` | gene the transcript belongs to (see above) |
 | `longest` | 1 for the isoform `--longest` keeps for this gene, else 0 |
 | `gc3s` | GC at third positions of synonymous codons (Met, Trp and stops excluded) |
 | `enc_wright` | effective number of codons, Wright (1990), as computed by CodonW |
 | `enc_sun` | effective number of codons, Sun, Yang & Xia (2013) |
 | `enc_expected` | ENC expected from GC3s alone, 2 + s + 29/(s² + (1−s)²) (Wright 1990) |
+| `transl_table` | genetic code used for the transcript (NCBI table number) |
 
 The first 16 columns are in the same order as in earlier versions.
 
@@ -176,7 +180,8 @@ gff-stats codons --by gene -g annotation.gff3 -f genome.fa -o per_gene.tsv  # or
 ```
 
 `codons` writes a tidy codon usage table, 64 rows per group (the genome, each sequence
-or each gene), ordered by amino acid: `group`, `aa`, `codon`, `count`, `per_thousand`
+or each gene) and genetic code, ordered by amino acid: `group`, `transl_table`, `aa`,
+`codon`, `count`, `per_thousand`
 (of all codons, stops included), `fraction` (of the amino acid's codons) and `rscu`
 (relative synonymous codon usage: the fraction times the number of synonymous
 codons, so 1 means no preference). Counts are pooled over the isoform `--longest`
@@ -205,8 +210,64 @@ median ENC is 54.3 (Wright) and 52.9 (Sun). For genes under 100 codons, Wright's
 median rises to 60.1 while Sun's stays at 52.2. The two agree closely for genes of
 300 codons or more (r = 0.95), and 73% of genes lie below the GC3s expectation.
 
-All of these use the standard genetic code, so values for mitochondrial genes are not
-meaningful yet.
+## Genetic codes
+
+Translation, stop codons, the four-fold and six-fold site sets, GC3s, both ENCs and
+RSCU all follow each transcript's genetic code. The code is chosen per transcript, in
+this order:
+
+1. `--seq-table SEQ=N` for the transcript's sequence (repeatable or comma-separated, e.g.
+   `--seq-table MT=5` for the mitogenome of an insect assembly);
+2. a `transl_table=N` attribute on its CDS lines, as in NCBI GFF3 files;
+3. `-T/--table N` (default 1, the standard code).
+
+`stat` reports the code used in its `transl_table` column, and `codons` pools genes
+with different codes into separate tables (its `transl_table` column), so a
+mitogenome is not mixed into the nuclear codon usage. If most transcripts on a sequence
+have internal stops, the stderr summary names the sequence and suggests `--seq-table`;
+this is what an unflagged mitochondrial contig looks like under the standard code.
+
+For a code other than the standard one, Wright's ENC is generalised to Σ Kₖ/Fₖ over the
+code's classes of amino acids with k codons (in the vertebrate mitochondrial code, for
+example, 12 two-codon, 6 four-codon and 2 six-codon amino acids), and both ENCs are capped
+at the code's number of sense codons. `enc_expected` keeps Wright's closed form, which was
+derived for the standard code.
+
+The 24 supported tables, with amino acids taken from seqkit 2.10 (`seqkit translate -T N`);
+translations agree with seqkit for all of them. Tables 15, 32 and 33 are not included.
+Tables 27, 28 and 31 have context-dependent stop codons and are read with the sense meaning.
+
+| table | name |
+|---|---|
+| 1 | The Standard Code |
+| 2 | The Vertebrate Mitochondrial Code |
+| 3 | The Yeast Mitochondrial Code |
+| 4 | The Mold, Protozoan, and Coelenterate Mitochondrial Code and the Mycoplasma/Spiroplasma Code |
+| 5 | The Invertebrate Mitochondrial Code |
+| 6 | The Ciliate, Dasycladacean and Hexamita Nuclear Code |
+| 9 | The Echinoderm and Flatworm Mitochondrial Code |
+| 10 | The Euplotid Nuclear Code |
+| 11 | The Bacterial, Archaeal and Plant Plastid Code |
+| 12 | The Alternative Yeast Nuclear Code |
+| 13 | The Ascidian Mitochondrial Code |
+| 14 | The Alternative Flatworm Mitochondrial Code |
+| 16 | Chlorophycean Mitochondrial Code |
+| 21 | Trematode Mitochondrial Code |
+| 22 | Scenedesmus obliquus Mitochondrial Code |
+| 23 | Thraustochytrium Mitochondrial Code |
+| 24 | Pterobranchia Mitochondrial Code |
+| 25 | Candidate Division SR1 and Gracilibacteria Code |
+| 26 | Pachysolen tannophilus Nuclear Code |
+| 27 | Karyorelict Nuclear |
+| 28 | Condylostoma Nuclear |
+| 29 | Mesodinium Nuclear |
+| 30 | Peritrich Nuclear |
+| 31 | Blastocrithidia Nuclear |
+
+On the *Vanessa cardui* mitogenome annotated by MitoFinder, the standard code gives
+internal stops in all 12 protein-coding genes; with `--seq-table <mito contig>=5`, 9 have
+none and the proteins are identical to MitoFinder's own translations, including the
+three genes whose stops come from the annotation itself.
 
 ## Changes in 0.3.0
 
@@ -231,9 +292,10 @@ The command line also changed:
   prefix inside a fixed `./gff-stats/` directory, and `seq -o` was ignored.
 - `seq` headers are now `>transcript_id gene=gene_id seqid:start-end(strand)` (per-CDS
   mode: `>transcript_id_cdsN ...`, numbered 5' to 3'), so the first word is a unique ID.
-- `attr_id` is the transcript ID in both modes, and 14 columns were appended to the
-  table, including `gene_id`, `longest` and the ENC columns.
+- `attr_id` is the transcript ID in both modes, and 15 columns were appended to the
+  table, including `gene_id`, `longest`, the ENC columns and `transl_table`.
 - New `--longest` option (one isoform per gene), `summary` command (per-sequence and
   window summaries, replacing `calculate_GC3_per_window.py`), `codons` command (codon
-  usage and RSCU tables) and ENC/GC3s columns in `stat`.
+  usage and RSCU tables), ENC/GC3s columns in `stat`, and genetic code tables
+  (`-T`, `--seq-table`, `transl_table` attributes).
 - The column `gc3_sker` was renamed `gc3_skew`.

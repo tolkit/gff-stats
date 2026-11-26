@@ -8,18 +8,19 @@
 
 use crate::dna;
 use crate::gff::{Annotation, Strand, Transcript};
-use crate::run::{process, select_longest, Summary};
+use crate::run::{process, select_longest, Codes, Summary};
 use crate::stats::{push_ratio, push_uint, Composition, Degeneracy};
 use anyhow::{bail, Result};
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Options for [`summary`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SummaryOptions {
     /// Window size in bases; `None` for one row per sequence.
     pub window: Option<usize>,
     pub degeneracy: Degeneracy,
+    pub codes: Codes,
     pub threads: usize,
 }
 
@@ -106,6 +107,7 @@ fn count_bins(
     tids: &[u32],
     window: usize,
     deg: Degeneracy,
+    codes: &Codes,
 ) -> (Vec<Bin>, usize) {
     let len = contig.len();
     let mut bins = vec![Bin::default(); len.div_ceil(window)];
@@ -115,13 +117,13 @@ fn count_bins(
 
     let mut cds = Vec::new();
     let mut win = Vec::new();
-    let (keep, genes, _) = select_longest(ann, contig, tids, &mut cds);
-    let set = deg.codons();
+    let (keep, genes, _) = select_longest(ann, contig, tids, codes, &mut cds);
     for (k, &ti) in tids.iter().enumerate() {
         if !keep[k] {
             continue;
         }
         let t = &ann.transcripts[ti as usize];
+        let set = deg.codons(codes.for_transcript(t));
         t.splice_into(contig, &mut cds);
         window_of_bases(t, window, &mut win);
         debug_assert_eq!(win.len(), cds.len());
@@ -187,7 +189,7 @@ where
                 .count();
             out_of_bounds.fetch_add(oob, Relaxed);
             let window = opts.window.unwrap_or(len).min(len);
-            let (bins, g) = count_bins(ann, contig, tids, window, opts.degeneracy);
+            let (bins, g) = count_bins(ann, contig, tids, window, opts.degeneracy, &opts.codes);
             genes.fetch_add(g, Relaxed);
             rows.fetch_add(bins.len(), Relaxed);
             for (b, bin) in bins.iter().enumerate() {
@@ -244,6 +246,7 @@ c1\t.\tCDS\t1\t6\t.\t+\t0\tParent=t1b
         let opts = SummaryOptions {
             window,
             degeneracy: Degeneracy::Fourfold,
+            codes: Codes::standard(&ann),
             threads: 2,
         };
         summary(&ann, FA, &opts, &mut out).unwrap();
@@ -308,6 +311,7 @@ c1\t.\tCDS\t1\t6\t.\t+\t0\tParent=t1b
         let opts = SummaryOptions {
             window: Some(6),
             degeneracy: Degeneracy::Fourfold,
+            codes: Codes::standard(&ann),
             threads: 1,
         };
         summary(&ann, FA, &opts, &mut out).unwrap();

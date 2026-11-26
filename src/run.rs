@@ -5,7 +5,7 @@
 //! sequence into an output chunk. Chunks are written in FASTA order, so output is
 //! deterministic and at most about `threads` sequences are held in memory.
 
-use crate::dna;
+use crate::dna::{self, GeneticCode};
 use crate::fasta;
 use crate::gff::{Annotation, Strand, Transcript};
 use crate::stats::{push_ratio, push_uint, CdsStats, Composition, Degeneracy};
@@ -28,7 +28,7 @@ pub struct Summary {
     pub out_of_bounds: usize,
     /// Spliced transcripts whose length after the 5' phase is not a multiple of 3.
     pub not_mod3: usize,
-    /// Transcripts with stop codons before the last codon (standard code).
+    /// Transcripts with stop codons before the last codon (in their genetic code).
     pub internal_stops: usize,
     /// GFF sequences that never appeared in the FASTA, with their transcript counts.
     pub missing: Vec<(String, usize)>,
@@ -39,6 +39,9 @@ pub struct Summary {
     /// Genes where `--longest` chose a shorter intact isoform over a longer one
     /// with internal stops or a partial codon.
     pub longest_overrides: usize,
+    /// Sequences where most transcripts have internal stops: (seqid, transcripts
+    /// with internal stops, transcripts, genetic code used).
+    pub stop_heavy: Vec<(String, usize, usize, u8)>,
 }
 
 #[derive(Default)]
@@ -50,6 +53,7 @@ struct Tally {
     internal_stops: AtomicUsize,
     genes: AtomicUsize,
     longest_overrides: AtomicUsize,
+    stop_heavy: Mutex<Vec<(String, usize, usize, u8)>>,
 }
 
 impl Tally {
@@ -169,7 +173,90 @@ fn finish(mut s: Summary, t: Tally) -> Summary {
     s.internal_stops = t.internal_stops.into_inner();
     s.genes = t.genes.into_inner();
     s.longest_overrides = t.longest_overrides.into_inner();
+    s.stop_heavy = t.stop_heavy.into_inner().unwrap();
+    s.stop_heavy.sort();
     s
+}
+
+/// Note a sequence where most transcripts have internal stops: probably a
+/// mitochondrial or other sequence that needs a different genetic code.
+fn note_stops(t: &Tally, seqid: &str, stops: usize, done: usize, code: &GeneticCode) {
+    if done >= 3 && 2 * stops > done {
+        t.stop_heavy
+            .lock()
+            .unwrap()
+            .push((seqid.to_string(), stops, done, code.id));
+    }
+}
+
+/// Which genetic code each transcript uses: a per-sequence override, else the
+/// transcript's `transl_table` attribute, else the default.
+#[derive(Clone, Debug)]
+pub struct Codes {
+    default: &'static GeneticCode,
+    /// Overrides by sequence index of the annotation.
+    per_seq: Vec<Option<&'static GeneticCode>>,
+    /// Override sequence names that are not in the annotation.
+    pub unknown_seqs: Vec<String>,
+}
+
+impl Codes {
+    /// `default` and `overrides` are NCBI table numbers. Fails on unsupported
+    /// tables, including any `transl_table` attribute in the annotation.
+    pub fn new(ann: &Annotation, default: u8, overrides: &[(String, u8)]) -> Result<Self> {
+        let get = |id: u8, what: &str| {
+            dna::genetic_code(id).ok_or_else(|| {
+                let ids: Vec<String> = dna::genetic_codes()
+                    .iter()
+                    .map(|c| c.id.to_string())
+                    .collect();
+                anyhow::anyhow!(
+                    "genetic code {id} ({what}) is not supported; available: {}",
+                    ids.join(", ")
+                )
+            })
+        };
+        let default = get(default, "--table")?;
+        let mut per_seq = vec![None; ann.seqids.len()];
+        let mut unknown_seqs = Vec::new();
+        for (name, id) in overrides {
+            let code = get(*id, &format!("--seq-table {name}={id}"))?;
+            match ann.seqid_index(name) {
+                Some(i) => per_seq[i as usize] = Some(code),
+                None => unknown_seqs.push(name.clone()),
+            }
+        }
+        let mut attr: Vec<u8> = ann
+            .transcripts
+            .iter()
+            .filter_map(|t| t.transl_table)
+            .collect();
+        attr.sort_unstable();
+        attr.dedup();
+        for id in attr {
+            get(id, "transl_table attribute in the GFF")?;
+        }
+        Ok(Codes {
+            default,
+            per_seq,
+            unknown_seqs,
+        })
+    }
+
+    /// The standard code for everything (except `transl_table` attributes).
+    pub fn standard(ann: &Annotation) -> Self {
+        Codes::new(ann, 1, &[]).expect("table 1 exists")
+    }
+
+    /// The code used for transcript `t`.
+    pub fn for_transcript(&self, t: &Transcript) -> &'static GeneticCode {
+        if let Some(c) = self.per_seq.get(t.seqid as usize).copied().flatten() {
+            return c;
+        }
+        t.transl_table
+            .and_then(dna::genetic_code)
+            .unwrap_or(self.default)
+    }
 }
 
 /// The isoform `--longest` keeps for each gene among the transcripts `tids` of one
@@ -183,6 +270,7 @@ pub fn select_longest(
     ann: &Annotation,
     contig: &[u8],
     tids: &[u32],
+    codes: &Codes,
     cds: &mut Vec<u8>,
 ) -> (Vec<bool>, usize, usize) {
     // gene -> (position in tids, (intact, length), longest length of any isoform)
@@ -194,7 +282,7 @@ pub fn select_longest(
         }
         t.splice_into(contig, cds);
         let s = CdsStats::compute(cds, t.five_prime_phase());
-        let key = (s.internal_stops == 0 && s.trailing == 0, t.cds_len());
+        let key = (s.is_intact(codes.for_transcript(t)), t.cds_len());
         best.entry(t.gene)
             .and_modify(|b| {
                 if key > b.1 {
@@ -215,13 +303,14 @@ pub fn select_longest(
 }
 
 /// Options for [`stat`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct StatOptions {
     /// One row per transcript (spliced CDS) rather than per CDS line.
     pub spliced: bool,
     pub degeneracy: Degeneracy,
     /// Only report the isoform [`select_longest`] keeps for each gene.
     pub longest: bool,
+    pub codes: Codes,
     pub threads: usize,
 }
 
@@ -252,6 +341,7 @@ pub fn stat_header(deg: Degeneracy) -> String {
         "enc_wright",
         "enc_sun",
         "enc_expected",
+        "transl_table",
     ] {
         cols.push(s.into());
     }
@@ -270,6 +360,7 @@ struct Row<'a> {
     seqid: &'a str,
     t: &'a Transcript,
     gene: &'a str,
+    code: &'a GeneticCode,
     start: usize,
     end: usize,
     n_cds: usize,
@@ -277,6 +368,7 @@ struct Row<'a> {
 }
 
 fn stat_row(buf: &mut Vec<u8>, r: &Row, s: &CdsStats, deg: Degeneracy) {
+    let code = r.code;
     buf.extend_from_slice(r.seqid.as_bytes());
     buf.push(b'\t');
     buf.extend_from_slice(r.t.id.as_bytes());
@@ -284,7 +376,7 @@ fn stat_row(buf: &mut Vec<u8>, r: &Row, s: &CdsStats, deg: Degeneracy) {
     push_uint(buf, r.start as u64);
     buf.push(b'\t');
     push_uint(buf, r.end as u64);
-    let four = s.degenerate_third(deg);
+    let four = s.degenerate_third(deg, code);
     push_comp4(buf, &four);
     push_comp4(buf, &s.whole());
     push_comp4(buf, &s.pos[2]);
@@ -301,20 +393,22 @@ fn stat_row(buf: &mut Vec<u8>, r: &Row, s: &CdsStats, deg: Degeneracy) {
     buf.push(b'\t');
     push_uint(buf, four.acgt());
     buf.push(b'\t');
-    push_uint(buf, s.internal_stops as u64);
+    push_uint(buf, s.internal_stops(code) as u64);
     buf.push(b'\t');
     buf.extend_from_slice(r.gene.as_bytes());
     buf.extend_from_slice(if r.longest { b"\t1" } else { b"\t0" });
-    let gc3s = usage::gc3s(&s.codons);
+    let gc3s = usage::gc3s(&s.codons, code);
     for v in [
         gc3s,
-        usage::enc_wright(&s.codons),
-        Some(usage::enc_sun(&s.codons)),
+        usage::enc_wright(&s.codons, code),
+        Some(usage::enc_sun(&s.codons, code)),
         gc3s.map(usage::enc_expected),
     ] {
         buf.push(b'\t');
         push_ratio(buf, v);
     }
+    buf.push(b'\t');
+    push_uint(buf, code.id as u64);
     buf.push(b'\n');
 }
 
@@ -334,8 +428,9 @@ where
         out,
         |seqid, contig, tids, buf| {
             let mut cds = Vec::new();
-            let (keep, genes, overrides) = select_longest(ann, contig, tids, &mut cds);
+            let (keep, genes, overrides) = select_longest(ann, contig, tids, &opts.codes, &mut cds);
             let (mut done, mut rows, mut oob, mut nm3, mut stops) = (0, 0, 0, 0, 0);
+            let mut last_code = None;
             for (k, &ti) in tids.iter().enumerate() {
                 let t = &ann.transcripts[ti as usize];
                 if !t.fits(contig.len()) {
@@ -346,10 +441,13 @@ where
                     continue;
                 }
                 done += 1;
+                let code = opts.codes.for_transcript(t);
+                last_code = Some(code);
                 let mut row = Row {
                     seqid,
                     t,
                     gene: &ann.genes[t.gene as usize],
+                    code,
                     start: t.start(),
                     end: t.end(),
                     n_cds: t.segments.len(),
@@ -359,7 +457,7 @@ where
                     t.splice_into(contig, &mut cds);
                     let s = CdsStats::compute(&cds, t.five_prime_phase());
                     nm3 += (s.trailing != 0) as usize;
-                    stops += (s.internal_stops > 0) as usize;
+                    stops += (s.internal_stops(code) > 0) as usize;
                     stat_row(buf, &row, &s, opts.degeneracy);
                     rows += 1;
                 } else {
@@ -369,7 +467,7 @@ where
                         cds.clear();
                         seg.extract_into(contig, t.strand, &mut cds);
                         let s = CdsStats::compute(&cds, seg.phase.unwrap_or(0) as usize);
-                        any_stop |= s.internal_stops > 0;
+                        any_stop |= s.internal_stops(code) > 0;
                         row.start = seg.start;
                         row.end = seg.end;
                         stat_row(buf, &row, &s, opts.degeneracy);
@@ -377,6 +475,9 @@ where
                     }
                     stops += any_stop as usize;
                 }
+            }
+            if let Some(code) = last_code {
+                note_stops(&tally, seqid, stops, done, code);
             }
             Tally::add(&tally.transcripts, done);
             Tally::add(&tally.records, rows);
@@ -391,15 +492,16 @@ where
 }
 
 /// Options for [`seq`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SeqOptions {
     /// One record per transcript (spliced CDS) rather than per CDS line.
     pub spliced: bool,
-    /// Translate (standard code; one terminal stop removed). Either way, output
-    /// starts at the first complete codon (the 5' phase bases are dropped).
+    /// Translate (one terminal stop removed). Either way, output starts at the
+    /// first complete codon (the 5' phase bases are dropped).
     pub protein: bool,
     /// Only write the isoform [`select_longest`] keeps for each gene.
     pub longest: bool,
+    pub codes: Codes,
     pub threads: usize,
 }
 
@@ -433,23 +535,27 @@ fn fasta_header(
     buf.extend_from_slice(b")\n");
 }
 
-fn fasta_body(buf: &mut Vec<u8>, cds: &[u8], phase: usize, protein: bool) -> bool {
-    if protein {
-        let start = buf.len();
-        dna::translate_into(&cds[phase.min(cds.len())..], buf);
-        let stops = buf[start..].iter().filter(|&&a| a == b'*').count();
-        if buf.len() > start && buf[buf.len() - 1] == b'*' {
-            buf.pop();
+/// Append the record body; returns whether the translation has internal stops.
+fn fasta_body(buf: &mut Vec<u8>, cds: &[u8], phase: usize, protein: Option<&GeneticCode>) -> bool {
+    let cds = &cds[phase.min(cds.len())..];
+    match protein {
+        Some(code) => {
+            let start = buf.len();
+            code.translate_into(cds, buf);
+            let stops = buf[start..].iter().filter(|&&a| a == b'*').count();
+            let terminal = buf.len() > start && buf[buf.len() - 1] == b'*';
+            if terminal {
+                buf.pop();
+            }
             buf.push(b'\n');
-            return stops > 1;
+            stops > terminal as usize
         }
-        buf.push(b'\n');
-        stops > 0
-    } else {
-        // like gffread -x: start at the first complete codon
-        buf.extend_from_slice(&cds[phase.min(cds.len())..]);
-        buf.push(b'\n');
-        false
+        None => {
+            // like gffread -x: start at the first complete codon
+            buf.extend_from_slice(cds);
+            buf.push(b'\n');
+            false
+        }
     }
 }
 
@@ -469,7 +575,8 @@ where
         |seqid, contig, tids, buf| {
             let mut cds = Vec::new();
             let keep = if opts.longest {
-                let (keep, genes, overrides) = select_longest(ann, contig, tids, &mut cds);
+                let (keep, genes, overrides) =
+                    select_longest(ann, contig, tids, &opts.codes, &mut cds);
                 Tally::add(&tally.genes, genes);
                 Tally::add(&tally.longest_overrides, overrides);
                 keep
@@ -477,6 +584,7 @@ where
                 vec![true; tids.len()]
             };
             let (mut done, mut recs, mut oob, mut nm3, mut stops) = (0, 0, 0, 0, 0);
+            let mut last_code = None;
             for (k, &ti) in tids.iter().enumerate() {
                 let t = &ann.transcripts[ti as usize];
                 if !t.fits(contig.len()) {
@@ -487,13 +595,16 @@ where
                     continue;
                 }
                 done += 1;
+                let code = opts.codes.for_transcript(t);
+                last_code = Some(code);
+                let protein = opts.protein.then_some(code);
                 let gene = &ann.genes[t.gene as usize];
                 if opts.spliced {
                     t.splice_into(contig, &mut cds);
                     let phase = t.five_prime_phase();
                     nm3 += ((cds.len().saturating_sub(phase)) % 3 != 0) as usize;
                     fasta_header(buf, &t.id, None, gene, seqid, t.start(), t.end(), t.strand);
-                    stops += fasta_body(buf, &cds, phase, opts.protein) as usize;
+                    stops += fasta_body(buf, &cds, phase, protein) as usize;
                     recs += 1;
                 } else {
                     let mut any_stop = false;
@@ -510,12 +621,14 @@ where
                             seg.end,
                             t.strand,
                         );
-                        any_stop |=
-                            fasta_body(buf, &cds, seg.phase.unwrap_or(0) as usize, opts.protein);
+                        any_stop |= fasta_body(buf, &cds, seg.phase.unwrap_or(0) as usize, protein);
                         recs += 1;
                     }
                     stops += any_stop as usize;
                 }
+            }
+            if let (Some(code), true) = (last_code, opts.protein) {
+                note_stops(&tally, seqid, stops, done, code);
             }
             Tally::add(&tally.transcripts, done);
             Tally::add(&tally.records, recs);
@@ -577,6 +690,7 @@ chrI\t.\tCDS\t19\t27\t.\t+\t0\tParent=h2
             spliced,
             protein,
             longest: false,
+            codes: Codes::standard(&ann),
             threads: 2,
         };
         let s = seq(&ann, FA, &opts, &mut out).unwrap();
@@ -595,6 +709,7 @@ chrI\t.\tCDS\t19\t27\t.\t+\t0\tParent=h2
             spliced,
             degeneracy: Degeneracy::Fourfold,
             longest,
+            codes: Codes::standard(&ann),
             threads: 3,
         };
         let s = stat(&ann, fa, &opts, &mut out).unwrap();
@@ -639,7 +754,7 @@ chrI\t.\tCDS\t19\t27\t.\t+\t0\tParent=h2
     fn stat_rows() {
         let (lines, _) = stat_table(GFF, FA, true, false);
         assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0].len(), 30);
+        assert_eq!(lines[0].len(), 31);
         assert_eq!(lines[0][4], "four_fold_deg_gc_per");
         let t1 = &lines[1];
         assert_eq!(&t1[..4], ["chr1", "t1", "1", "19"]);
@@ -653,7 +768,7 @@ chrI\t.\tCDS\t19\t27\t.\t+\t0\tParent=h2
         assert_eq!(&t1[22..26], ["2", "0", "t1", "1"]);
         // synonymous codons GCC GGA TTA: GC3s 1/3; no two-fold amino acid, so
         // Wright's ENC is undefined; expected ENC 2 + 1/3 + 29/(1/9 + 4/9)
-        assert_eq!(&t1[26..], ["0.333333", "NA", "55.171429", "54.533333"]);
+        assert_eq!(&t1[26..], ["0.333333", "NA", "55.171429", "54.533333", "1"]);
         let t2 = &lines[2];
         assert_eq!(&t2[..4], ["chr1", "t2", "21", "36"]);
         assert_eq!(&t2[16..20], ["-", "2", "12", "3"]);
@@ -691,6 +806,7 @@ chrI\t.\tCDS\t19\t27\t.\t+\t0\tParent=h2
             spliced: true,
             protein: true,
             longest: true,
+            codes: Codes::standard(&ann),
             threads: 1,
         };
         seq(&ann, ISO_FA, &opts, &mut out).unwrap();
@@ -723,6 +839,7 @@ chrI\t.\tmRNA\t1\t10\t.\t+\t.\tID=d;Parent=G
                 spliced: false,
                 degeneracy: Degeneracy::Sixfold,
                 longest: false,
+                codes: Codes::standard(&ann),
                 threads,
             };
             stat(&ann, FA, &opts, &mut out).unwrap();
@@ -732,5 +849,95 @@ chrI\t.\tmRNA\t1\t10\t.\t+\t.\tID=d;Parent=G
         for t in [2, 4, 8] {
             assert_eq!(run(t), one);
         }
+    }
+
+    #[test]
+    fn genetic_codes_per_sequence_and_attribute() {
+        // ATG TGA TGG AGA TAA: TGA internal stop in table 1, Trp in 2 and 5;
+        // AGA is Arg in 1, Ser in 5 and a stop in 2
+        let fa = b">nuc\nATGTGATGGAGATAA\n>MT\nATGTGATGGAGATAA\n>MT2\nATGTGATGGAGATAA\n";
+        let gff = b"nuc\t.\tCDS\t1\t15\t.\t+\t0\tParent=n
+MT\t.\tCDS\t1\t15\t.\t+\t0\tParent=m
+MT2\t.\tCDS\t1\t15\t.\t+\t0\tParent=v;transl_table=2
+";
+        let ann = gff::parse(&gff[..]).unwrap();
+        let codes = Codes::new(&ann, 1, &[("MT".into(), 5), ("chrQ".into(), 2)]).unwrap();
+        assert_eq!(codes.unknown_seqs, ["chrQ"]);
+        let mut out = Vec::new();
+        let opts = SeqOptions {
+            spliced: true,
+            protein: true,
+            longest: false,
+            codes: codes.clone(),
+            threads: 2,
+        };
+        let s = seq(&ann, &fa[..], &opts, &mut out).unwrap();
+        let prots: Vec<String> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('>'))
+            .map(String::from)
+            .collect();
+        assert_eq!(prots, ["M*WR", "MWWS", "MWW*"]);
+        assert_eq!(s.internal_stops, 2);
+
+        let mut out = Vec::new();
+        let opts = StatOptions {
+            spliced: true,
+            degeneracy: Degeneracy::Fourfold,
+            longest: false,
+            codes,
+            threads: 1,
+        };
+        stat(&ann, &fa[..], &opts, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let rows: Vec<Vec<&str>> = out
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').collect())
+            .collect();
+        let col = |r: &Vec<&str>, i: usize| r[i].to_string();
+        // internal_stops and transl_table columns
+        assert_eq!(
+            rows.iter()
+                .map(|r| (col(r, 23), col(r, 30)))
+                .collect::<Vec<_>>(),
+            [
+                ("1".into(), "1".into()),
+                ("0".into(), "5".into()),
+                ("1".into(), "2".into())
+            ]
+        );
+        // an unsupported table is an error
+        assert!(Codes::new(&ann, 7, &[]).is_err());
+        let bad =
+            gff::parse(&b"nuc\t.\tCDS\t1\t9\t.\t+\t0\tParent=n;transl_table=99\n"[..]).unwrap();
+        assert!(Codes::new(&bad, 1, &[]).is_err());
+    }
+
+    #[test]
+    fn flags_sequences_where_most_transcripts_have_stops() {
+        let fa = b">MT\nATGTGATAAATGTGATAAATGTGATAA\n";
+        let gff = b"MT\t.\tCDS\t1\t9\t.\t+\t0\tParent=a
+MT\t.\tCDS\t10\t18\t.\t+\t0\tParent=b
+MT\t.\tCDS\t19\t27\t.\t+\t0\tParent=c
+";
+        let ann = gff::parse(&gff[..]).unwrap();
+        let run = |codes| {
+            let opts = StatOptions {
+                spliced: true,
+                degeneracy: Degeneracy::Fourfold,
+                longest: false,
+                codes,
+                threads: 1,
+            };
+            stat(&ann, &fa[..], &opts, &mut Vec::new()).unwrap()
+        };
+        assert_eq!(
+            run(Codes::standard(&ann)).stop_heavy,
+            [("MT".to_string(), 3, 3, 1)]
+        );
+        let mt = Codes::new(&ann, 1, &[("MT".into(), 5)]).unwrap();
+        assert!(run(mt).stop_heavy.is_empty());
     }
 }

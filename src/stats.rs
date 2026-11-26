@@ -4,7 +4,7 @@
 //! table; every reported statistic (GC, GC1/2/3, GC4, skews, stop codons) is
 //! derived from those counts.
 
-use crate::dna::{self, BASE};
+use crate::dna::{GeneticCode, BASE};
 
 /// Base counts: A, C, G, T and "other" (N, IUPAC codes...). Case-insensitive.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -115,18 +115,20 @@ impl Composition {
 /// Which degenerate codons the "GC4" statistics are computed over.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum Degeneracy {
-    /// Third positions of the 32 four-fold degenerate codons.
+    /// Third positions of four-fold degenerate codons (32 in the standard code).
     #[default]
     Fourfold,
-    /// Four-fold codons plus the two-fold codons of Leu, Ser and Arg (38 codons).
+    /// Four-fold codons plus the other codons of amino acids with six or more
+    /// codons (in the standard code, the two-fold codons of Leu, Ser and Arg: 38).
     Sixfold,
 }
 
 impl Degeneracy {
-    pub fn codons(self) -> &'static [bool; 64] {
+    /// The degenerate codons of `code` this setting selects.
+    pub fn codons(self, code: &GeneticCode) -> &[bool; 64] {
         match self {
-            Degeneracy::Fourfold => &dna::FOURFOLD,
-            Degeneracy::Sixfold => &dna::SIXFOLD,
+            Degeneracy::Fourfold => &code.fourfold,
+            Degeneracy::Sixfold => &code.sixfold,
         }
     }
     pub fn label(self) -> &'static str {
@@ -147,12 +149,12 @@ pub struct CdsStats {
     /// Bases outside complete codons: skipped by the 5' phase, or in a trailing
     /// partial codon.
     pub flank: Composition,
-    /// Counts of each unambiguous codon, indexed by [`dna::codon_index`].
+    /// Counts of each unambiguous codon, indexed by [`crate::dna::codon_index`].
     pub codons: [u32; 64],
     /// Complete codons, including those containing ambiguous bases.
     pub n_codons: usize,
-    /// Stop codons before the last codon.
-    pub internal_stops: u32,
+    /// The last complete codon, if unambiguous.
+    pub last_codon: Option<usize>,
     /// Bases left over after the last complete codon (0, 1 or 2).
     pub trailing: usize,
 }
@@ -185,20 +187,29 @@ impl CdsStats {
         for &b in tail {
             flank.add(b);
         }
-        let stops: u32 = (0..64)
-            .filter(|&i| dna::is_stop(i))
-            .map(|i| codons[i])
-            .sum();
-        let terminal = (last < 64 && dna::is_stop(last)) as u32;
         CdsStats {
             len: seq.len(),
             pos,
             flank,
             codons,
             n_codons,
-            internal_stops: stops - terminal,
+            last_codon: (last < 64).then_some(last),
             trailing: tail.len(),
         }
+    }
+
+    /// Stop codons of `code` before the last codon.
+    pub fn internal_stops(&self, code: &GeneticCode) -> u32 {
+        let stops: u32 = (0..64)
+            .filter(|&i| code.is_stop(i))
+            .map(|i| self.codons[i])
+            .sum();
+        stops - self.last_codon.is_some_and(|c| code.is_stop(c)) as u32
+    }
+
+    /// No internal stops and a whole number of codons after the 5' phase.
+    pub fn is_intact(&self, code: &GeneticCode) -> bool {
+        self.trailing == 0 && self.internal_stops(code) == 0
     }
 
     /// Composition of the whole sequence.
@@ -212,8 +223,8 @@ impl CdsStats {
 
     /// Third-position composition of the degenerate codons selected by `deg`.
     /// Its `acgt()` is the number of such codons.
-    pub fn degenerate_third(&self, deg: Degeneracy) -> Composition {
-        let set = deg.codons();
+    pub fn degenerate_third(&self, deg: Degeneracy, code: &GeneticCode) -> Composition {
+        let set = deg.codons(code);
         let mut c = Composition::default();
         for (i, &n) in self.codons.iter().enumerate() {
             if set[i] {
@@ -267,35 +278,42 @@ mod tests {
 
     #[test]
     fn codon_positions_and_degenerate_sites() {
+        let std = crate::dna::standard_code();
         // ATG GCC GGA TTA TAA + 'gc' trailing; lowercase must count
         let s = CdsStats::compute(b"ATGgccGGATTATAAgc", 0);
         assert_eq!(s.n_codons, 5);
         assert_eq!(s.trailing, 2);
-        assert_eq!(s.internal_stops, 0);
+        assert_eq!(s.internal_stops(std), 0);
         assert_eq!(s.pos[2], Composition([3, 1, 1, 0, 0])); // G C A A A -> A3 C1 G1
         let whole = s.whole();
         assert_eq!(whole.acgt(), 17);
         assert_eq!(whole.g() + whole.c(), 8);
         // four-fold: GCC, GGA -> third bases C, A
-        let f = s.degenerate_third(Degeneracy::Fourfold);
+        let f = s.degenerate_third(Degeneracy::Fourfold, std);
         assert_eq!(f, Composition([1, 1, 0, 0, 0]));
         // six-fold adds TTA -> A
-        let x = s.degenerate_third(Degeneracy::Sixfold);
+        let x = s.degenerate_third(Degeneracy::Sixfold, std);
         assert_eq!(x, Composition([2, 1, 0, 0, 0]));
     }
 
     #[test]
     fn phase_offset_and_internal_stops() {
+        let std = crate::dna::standard_code();
         // phase 2: skip "xx" -> ATG TAG CCC TGA
         let s = CdsStats::compute(b"NNATGTAGCCCTGA", 2);
         assert_eq!(s.n_codons, 4);
         assert_eq!(s.flank.other(), 2);
-        assert_eq!(s.internal_stops, 1);
+        assert_eq!(s.internal_stops(std), 1);
         let s = CdsStats::compute(b"ATGTAGNNN", 0);
-        assert_eq!(s.internal_stops, 1);
+        assert_eq!(s.internal_stops(std), 1);
         let s = CdsStats::compute(b"AT", 5);
         assert_eq!(s.n_codons, 0);
         assert_eq!(s.whole().acgt(), 2);
+        // TGA is Trp in mitochondrial codes
+        let s = CdsStats::compute(b"ATGTGATAA", 0);
+        assert_eq!(s.internal_stops(std), 1);
+        assert_eq!(s.internal_stops(crate::dna::genetic_code(5).unwrap()), 0);
+        assert!(s.is_intact(crate::dna::genetic_code(2).unwrap()) && !s.is_intact(std));
     }
 
     #[test]

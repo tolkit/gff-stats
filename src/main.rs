@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use gff_stats::run::{self, SeqOptions, StatOptions, Summary};
+use gff_stats::run::{self, Codes, SeqOptions, StatOptions, Summary};
 use gff_stats::summary::{self, SummaryOptions};
 use gff_stats::usage::{self, CodonOptions, GroupBy};
 use gff_stats::{gff, io, Degeneracy};
@@ -90,6 +90,40 @@ struct Common {
     /// Do not print progress and the summary to stderr.
     #[arg(short, long)]
     quiet: bool,
+    /// Genetic code (NCBI translation table): 1 standard, 2 vertebrate mitochondrial,
+    /// 4 mould/protozoan mitochondrial and Mycoplasma, 5 invertebrate mitochondrial,
+    /// 9 echinoderm/flatworm mitochondrial, 11 bacterial/archaeal/plastid, ...
+    #[arg(short = 'T', long, default_value_t = 1)]
+    table: u8,
+    /// Genetic code for one sequence, e.g. MT=5 (repeatable or comma-separated).
+    /// Takes precedence over transl_table=N attributes on CDS lines, which in turn
+    /// take precedence over --table.
+    #[arg(long, value_name = "SEQ=N", value_parser = parse_seq_table, value_delimiter = ',')]
+    seq_table: Vec<(String, u8)>,
+}
+
+fn parse_seq_table(s: &str) -> std::result::Result<(String, u8), String> {
+    let (name, n) = s
+        .rsplit_once('=')
+        .ok_or_else(|| format!("'{s}' is not SEQ=N, e.g. MT=5"))?;
+    let n: u8 = n
+        .parse()
+        .map_err(|_| format!("'{n}' in '{s}' is not a table number"))?;
+    if name.is_empty() {
+        return Err(format!("'{s}' has no sequence name"));
+    }
+    Ok((name.to_string(), n))
+}
+
+fn codes(ann: &gff::Annotation, c: &Common) -> Result<Codes> {
+    let codes = Codes::new(ann, c.table, &c.seq_table)?;
+    if !codes.unknown_seqs.is_empty() && !c.quiet {
+        eprintln!(
+            "[-]\t--seq-table names not among the GFF's CDS-bearing sequences: {}",
+            codes.unknown_seqs.join(", ")
+        );
+    }
+    Ok(codes)
 }
 
 #[derive(Args)]
@@ -105,9 +139,9 @@ struct Select {
 
 #[derive(Args)]
 struct DegArg {
-    /// Codons used for the degenerate-site (GC4) columns: the 32 four-fold
-    /// codons, or those plus the two-fold codons of six-fold amino acids
-    /// (Leu, Ser, Arg).
+    /// Codons used for the degenerate-site (GC4) columns: four-fold degenerate
+    /// codons, or those plus the other codons of amino acids with six or more codons
+    /// (Leu, Ser, Arg in the standard code).
     #[arg(short, long, value_enum, default_value_t = Deg::Fourfold)]
     degeneracy: Deg,
 }
@@ -217,8 +251,13 @@ fn report(s: &Summary, spliced: bool, longest: bool, what: &str, t: Instant) {
     }
     if s.internal_stops > 0 {
         eprintln!(
-            "[-]\t{} transcripts contain internal stop codons (standard code)",
+            "[-]\t{} transcripts contain internal stop codons",
             s.internal_stops
+        );
+    }
+    for (seqid, stops, n, code) in &s.stop_heavy {
+        eprintln!(
+            "[-]\t{seqid}: {stops} of {n} transcripts have internal stops under genetic code {code}; if it is a mitochondrial or plastid sequence, try --seq-table {seqid}=N (e.g. 2 vertebrate, 5 invertebrate mitochondria, 11 plastids)"
         );
     }
     if !s.missing.is_empty() {
@@ -286,6 +325,7 @@ fn real_main() -> Result<()> {
                 spliced: select.spliced,
                 degeneracy: deg.degeneracy.into(),
                 longest: select.longest,
+                codes: codes(&ann, &common)?,
                 threads: common.threads,
             };
             let s = run::stat(&ann, fasta, &opts, &mut out)?;
@@ -306,6 +346,7 @@ fn real_main() -> Result<()> {
                 spliced: select.spliced,
                 protein,
                 longest: select.longest,
+                codes: codes(&ann, &common)?,
                 threads: common.threads,
             };
             let s = run::seq(&ann, fasta, &opts, &mut out)?;
@@ -325,6 +366,7 @@ fn real_main() -> Result<()> {
             let opts = SummaryOptions {
                 window,
                 degeneracy: deg.degeneracy.into(),
+                codes: codes(&ann, &common)?,
                 threads: common.threads,
             };
             let s = summary::summary(&ann, fasta, &opts, &mut out)?;
@@ -343,6 +385,7 @@ fn real_main() -> Result<()> {
                     By::Seq => GroupBy::Seq,
                     By::Gene => GroupBy::Gene,
                 },
+                codes: codes(&ann, &common)?,
                 threads: common.threads,
             };
             let s = usage::codon_table(&ann, fasta, &opts, &mut out)?;
@@ -358,6 +401,16 @@ fn real_main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::parse_size;
+
+    #[test]
+    fn seq_tables() {
+        use super::parse_seq_table;
+        assert_eq!(parse_seq_table("MT=5"), Ok(("MT".to_string(), 5)));
+        assert_eq!(parse_seq_table("a=b=2"), Ok(("a=b".to_string(), 2)));
+        assert!(parse_seq_table("MT").is_err());
+        assert!(parse_seq_table("=5").is_err());
+        assert!(parse_seq_table("MT=x").is_err());
+    }
 
     #[test]
     fn sizes() {

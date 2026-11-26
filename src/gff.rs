@@ -64,6 +64,8 @@ pub struct Transcript {
     /// Index into [`Annotation::seqids`].
     pub seqid: u32,
     pub strand: Strand,
+    /// Genetic code from a `transl_table=N` attribute on the transcript's CDS lines.
+    pub transl_table: Option<u8>,
     /// Sorted by genomic start.
     pub segments: Vec<Segment>,
 }
@@ -216,6 +218,7 @@ impl Builder {
             gene: u32::MAX,
             seqid,
             strand,
+            transl_table: None,
             segments: Vec::with_capacity(4),
         });
         self.gtf_gene.push(None);
@@ -275,14 +278,7 @@ impl Builder {
         }
     }
 
-    fn add(
-        &mut self,
-        id: &[u8],
-        gtf_gene: Option<&[u8]>,
-        seqid: u32,
-        strand: Strand,
-        seg: Segment,
-    ) {
+    fn add(&mut self, id: &[u8], attrs: &CdsAttrs, seqid: u32, strand: Strand, seg: Segment) {
         let t = match self.keys.get(id) {
             Some(&t) => {
                 let tr = &self.ann.transcripts[t as usize];
@@ -306,8 +302,12 @@ impl Builder {
             None => self.new_transcript(id.to_vec(), id, seqid, strand),
         };
         self.ann.transcripts[t as usize].segments.push(seg);
-        if let Some(g) = gtf_gene.filter(|g| !g.is_empty()) {
+        if let Some(g) = attrs.gene.filter(|g| !g.is_empty()) {
             self.gtf_gene[t as usize].get_or_insert_with(|| g.to_vec());
+        }
+        let tr = &mut self.ann.transcripts[t as usize];
+        if tr.transl_table.is_none() {
+            tr.transl_table = attrs.transl_table;
         }
     }
 }
@@ -349,12 +349,22 @@ fn gtf_value(v: &[u8]) -> &[u8] {
     v.strip_suffix(b"\"").unwrap_or(v)
 }
 
-/// The transcript key(s) of a CDS line and, for GTF, its gene_id.
-fn transcript_key(attrs: &[u8]) -> (Key<'_>, Option<&[u8]>) {
+/// What a CDS line's attributes say about its transcript.
+struct CdsAttrs<'a> {
+    key: Key<'a>,
+    /// GTF gene_id.
+    gene: Option<&'a [u8]>,
+    /// `transl_table=N` (NCBI GFF3).
+    transl_table: Option<u8>,
+}
+
+/// Read a CDS line's attribute column.
+fn cds_attrs(attrs: &[u8]) -> Result<CdsAttrs<'_>, String> {
     let mut id = None;
     let mut parent = None;
     let mut gtf = None;
     let mut gene = None;
+    let mut table = None;
     for field in attrs.split(|&b| b == b';') {
         let f = trim(field);
         if let Some(v) = f.strip_prefix(b"Parent=") {
@@ -365,6 +375,11 @@ fn transcript_key(attrs: &[u8]) -> (Key<'_>, Option<&[u8]>) {
             gene = Some(gtf_value(v));
         } else if let Some(v) = f.strip_prefix(b"ID=") {
             id = Some(v);
+        } else if let Some(v) = f.strip_prefix(b"transl_table=") {
+            let n = parse_pos(v)
+                .filter(|&n| n <= 255)
+                .ok_or_else(|| format!("invalid transl_table '{}'", String::from_utf8_lossy(v)))?;
+            table = Some(n as u8);
         }
     }
     let key = match (parent, gtf.or(id)) {
@@ -372,7 +387,11 @@ fn transcript_key(attrs: &[u8]) -> (Key<'_>, Option<&[u8]>) {
         (None, Some(v)) if !v.is_empty() => Key::Single(v),
         _ => Key::None,
     };
-    (key, gene)
+    Ok(CdsAttrs {
+        key,
+        gene,
+        transl_table: table,
+    })
 }
 
 /// Parse a GFF3/GTF stream, keeping CDS features. Parsing stops at a `##FASTA`
@@ -470,21 +489,21 @@ pub fn parse<R: BufRead>(mut r: R) -> Result<Annotation> {
             last_sidx
         };
 
-        let (key, gene) = transcript_key(attrs);
-        match key {
+        let a = cds_attrs(attrs).map_err(|e| anyhow::anyhow!("GFF line {lineno}: {e}"))?;
+        match a.key {
             Key::Parents(ps) => {
                 if ps.contains(&b',') {
                     b.ann.report.multi_parent += 1;
                 }
                 for p in ps.split(|&c| c == b',').filter(|p| !p.is_empty()) {
-                    b.add(p, gene, sidx, strand, seg);
+                    b.add(p, &a, sidx, strand, seg);
                 }
             }
-            Key::Single(id) => b.add(id, gene, sidx, strand, seg),
+            Key::Single(id) => b.add(id, &a, sidx, strand, seg),
             Key::None => {
                 b.ann.report.unnamed += 1;
                 let name = format!("{}:{}-{}", String::from_utf8_lossy(seqid), start, end);
-                b.add(name.as_bytes(), gene, sidx, strand, seg);
+                b.add(name.as_bytes(), &a, sidx, strand, seg);
             }
         }
     }
@@ -605,6 +624,18 @@ b\tx\tCDS\t1\t3\t.\t+\t0\tgene_id \"G\"; transcript_id \"T2\";
         let a = parse(&gtf[..]).unwrap();
         assert_eq!(genes(&a), [("T1", "G"), ("T2", "G")]);
         assert_eq!(a.report.split_genes, 1);
+    }
+
+    #[test]
+    fn transl_table_attribute() {
+        let gff = b"MT\t.\tCDS\t1\t9\t.\t+\t0\tParent=cox1;transl_table=5
+MT\t.\tCDS\t20\t28\t.\t+\t0\tParent=cox1
+c\t.\tCDS\t1\t9\t.\t+\t0\tParent=n1
+";
+        let a = parse(&gff[..]).unwrap();
+        let t: Vec<Option<u8>> = a.transcripts.iter().map(|t| t.transl_table).collect();
+        assert_eq!(t, [Some(5), None]);
+        assert!(parse(&b"c\t.\tCDS\t1\t9\t.\t+\t0\tParent=x;transl_table=five\n"[..]).is_err());
     }
 
     #[test]
