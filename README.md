@@ -28,6 +28,16 @@ cd gff-stats
 cargo install --path .   # or: cargo build --release; ./target/release/gff-stats
 ```
 
+## Input
+
+Two files: a GFF3 or GTF annotation (`-g`) and the genome FASTA it was made on (`-f`),
+each plain, gzipped or bgzipped (`-g -` reads the annotation from stdin). The first
+column of the GFF must match the first word of the FASTA headers. Sequences missing
+from the FASTA are reported, and the run fails if none match. Only `CDS` lines are
+needed, plus the `Parent` chain up to each gene; exons, UTRs and other features are
+ignored. Variants are not an input: for πN/πS, polymorphism or divergence counts at
+the classified sites come from elsewhere, e.g. a VCF intersected with the `sites` BED.
+
 ## Usage
 
 ```bash
@@ -102,6 +112,15 @@ complemented), and codons are read from the offset given by the phase of the 5'-
 segment. In per-CDS mode each segment is oriented and phased on its own. Bases outside
 complete codons (the 5' phase offset and any trailing partial codon) count towards the
 whole-CDS statistics but not towards codon-position statistics.
+
+Segments are ordered by coordinate, so a gene whose exons are not in genomic order
+cannot be assembled. This is the case for trans-spliced genes in plant organelles
+(mitochondrial *nad1*, *nad2* and *nad5*, plastid *rps12*): `exon_number` attributes are
+ignored, CDS lines of one transcript on different strands become separate transcripts
+(stderr counts them), and exons on one strand are joined in coordinate order rather than
+transcription order. Such transcripts usually show internal stops. RNA editing (C-to-U
+in plant organelles) is not applied either: every statistic describes the genomic
+sequence, and `sequence_alteration` features are ignored.
 
 Soft-masked (lower-case) bases are counted like upper-case ones. `seq` keeps the case of
 the genome and, like `gffread -x`, starts each sequence at its first complete codon (the
@@ -295,6 +314,11 @@ this order:
    `--seq-table MT=5` for the mitogenome of an insect assembly);
 2. a `transl_table=N` attribute on its CDS lines, as in NCBI GFF3 files;
 3. `-T/--table N` (default 1, the standard code).
+
+Plant mitochondria use the standard code (table 1), and plastids table 11, which assigns
+the same amino acids and differs only in alternative start codons; so for plant
+organelles the choice changes only the `transl_table` column. Animal mitochondria
+(tables 2, 5, 9, 13, 14, 21, …) do need their own table.
 
 `stat` reports the code used in its `transl_table` column, and `codons` pools genes
 with different codes into separate tables (its `transl_table` column), so a
