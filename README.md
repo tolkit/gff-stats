@@ -68,15 +68,16 @@ Options:
   -q, --quiet                    Do not print progress and the summary to stderr
   -T, --table <TABLE>            Genetic code (NCBI translation table): 1 standard, 2 vertebrate mitochondrial, 4 mould/protozoan mitochondrial and Mycoplasma, 5 invertebrate mitochondrial, 9 echinoderm/flatworm mitochondrial, 11 bacterial/archaeal/plastid, ... [default: 1]
       --seq-table <SEQ=N>        Genetic code for one sequence, e.g. MT=5 (repeatable or comma-separated). Takes precedence over transl_table=N attributes on CDS lines, which in turn take precedence over --table
+      --edits                    Apply RNA edits before computing anything: GFF features with edited_from= and edited_to= attributes (e.g. poa's sequence_alteration lines, C to T in the transcript's sense), whose Parent is a CDS ID or transcript ID
   -s, --spliced                  Join the CDS lines of each transcript (spliced CDS) instead of treating each CDS line separately
   -l, --longest                  Keep one isoform per gene: the longest CDS among isoforms with no internal stop codons and a whole number of codons (the longest overall if none qualifies)
   -d, --degeneracy <DEGENERACY>  Codons used for the degenerate-site (GC4) columns: four-fold degenerate codons, or those plus the other codons of amino acids with six or more codons (Leu, Ser, Arg in the standard code) [default: fourfold] [possible values: fourfold, sixfold]
   -h, --help                     Print help
 ```
 
-`gff-stats seq` takes the same `-g -f -s -l -o -t -q -T --seq-table` options plus `-p/--protein`;
-`gff-stats sites` takes `-g -f -l -o -t -q -T --seq-table` plus `--fold`, `-m/--merge`,
-`--drop-conflicts` and `--keep-stops`.
+`gff-stats seq` takes the same `-g -f -s -l -o -t -q -T --seq-table --edits` options plus
+`-p/--protein`; `gff-stats sites` takes `-g -f -l -o -t -q -T --seq-table --edits` plus
+`--fold`, `-m/--merge`, `--drop-conflicts` and `--keep-stops`.
 
 Output is written in FASTA order and, within a sequence, in GFF order; it is the same for
 any number of threads. A summary on stderr reports transcripts that were skipped (a CDS
@@ -107,20 +108,37 @@ Only `CDS` features are used. They are grouped into transcripts by `Parent` (GFF
 `transcript_id` (GTF) or, when neither is present, their own `ID`; a CDS with several
 parents (`Parent=t1,t2`) belongs to each. Grouping does not depend on line order, so
 Ensembl, NCBI, BRAKER and GTF files all work, sorted or not. Segments are joined in
-transcription order (descending coordinates on the minus strand, then reverse
-complemented), and codons are read from the offset given by the phase of the 5'-most
-segment. In per-CDS mode each segment is oriented and phased on its own. Bases outside
+transcription order, each reverse complemented if it is on the minus strand, and codons
+are read from the offset given by the phase of the 5'-most segment. Transcription order
+is the order of `exon_number` attributes (GFF3 `exon_number=N`, GTF `exon_number "N"`)
+when every CDS line of the transcript has a distinct one, and otherwise coordinate order
+(descending on the minus strand). In per-CDS mode each segment is oriented and phased on its own. Bases outside
 complete codons (the 5' phase offset and any trailing partial codon) count towards the
 whole-CDS statistics but not towards codon-position statistics.
 
-Segments are ordered by coordinate, so a gene whose exons are not in genomic order
-cannot be assembled. This is the case for trans-spliced genes in plant organelles
-(mitochondrial *nad1*, *nad2* and *nad5*, plastid *rps12*): `exon_number` attributes are
-ignored, CDS lines of one transcript on different strands become separate transcripts
-(stderr counts them), and exons on one strand are joined in coordinate order rather than
-transcription order. Such transcripts usually show internal stops. RNA editing (C-to-U
-in plant organelles) is not applied either: every statistic describes the genomic
-sequence, and `sequence_alteration` features are ignored.
+`exon_number` is what lets trans-spliced genes be assembled: in plant organelles,
+mitochondrial *nad1*, *nad2* and *nad5* and plastid *rps12* have exons far apart, out of
+genomic order or on both strands. A transcript with CDS on both strands has strand `.`
+in `stat` and `seq` (per-CDS rows and `sites` lines keep each segment's strand). Without
+`exon_number`, CDS lines of one parent on both strands become one transcript per strand,
+and the stderr summary counts them and any transcripts whose exon numbers reorder them.
+
+`--edits` applies RNA edits before anything is computed. An edit is a one-base GFF
+feature of any type with `edited_from=` and `edited_to=` attributes, given in the
+transcript's sense (C-to-U editing is `edited_from=C;edited_to=T` whatever the strand),
+whose `Parent` is a CDS `ID` or a transcript ID; poa writes them as
+`sequence_alteration` lines. An edit is applied only where the genome base matches
+`edited_from`, and the stderr summary counts edits read, attached and applied. With
+`--edits`, compositions, codon usage, translations and site classes describe the edited
+mRNA; without it, the genome.
+
+On the *Arabidopsis thaliana* mitogenome assembled with oatk and annotated by poa, the
+trans-spliced *nad1*, *nad2* and *nad5* have internal stops when joined in coordinate
+order and none in `exon_number` order (plastid *rps12*, with exons on both strands,
+likewise). All 355 of poa's edits (333 mitochondrial, 22 plastid) are applied, and each
+edited codon translates to the amino acid poa records for it (`resulting_aa`). Against
+the RefSeq proteins (NC_037304), which include editing, mean identity rises from 0.938
+unedited to 0.977 edited, with 23 of 29 genes at 0.99 or more.
 
 Soft-masked (lower-case) bases are counted like upper-case ones. `seq` keeps the case of
 the genome and, like `gffread -x`, starts each sequence at its first complete codon (the
@@ -142,7 +160,7 @@ codons). Skews are (G−C)/(G+C) and (A−T)/(A+T).
 | `four_fold_deg_gc_per`, `_at_per`, `_gc_skew`, `_at_skew` | third positions of four-fold degenerate codons (`six_fold_deg_*` with `-d sixfold`) |
 | `gc_per`, `at_per`, `gc_skew`, `at_skew` | the whole CDS |
 | `gc3_per`, `at3_per`, `gc3_skew`, `at3_skew` | third codon positions |
-| `strand` | `+`, `-` or `.` |
+| `strand` | `+`, `-` or `.` (no strand, or a trans-spliced transcript with CDS on both strands) |
 | `n_cds` | CDS segments joined (1 in per-CDS mode) |
 | `cds_len` | length in bases |
 | `n_codons` | complete codons read |
@@ -397,6 +415,7 @@ The command line also changed:
 - New `--longest` option (one isoform per gene), `summary` command (per-sequence and
   window summaries, replacing `calculate_GC3_per_window.py`), `codons` command (codon
   usage and RSCU tables), ENC/GC3s columns in `stat`, genetic code tables
-  (`-T`, `--seq-table`, `transl_table` attributes), and `sites` command (0-, 2-, 3- and
-  4-fold sites as BED).
+  (`-T`, `--seq-table`, `transl_table` attributes), `sites` command (0-, 2-, 3- and
+  4-fold sites as BED), trans-spliced genes joined in `exon_number` order, and RNA edits
+  (`--edits`).
 - The column `gc3_sker` was renamed `gc3_skew`.

@@ -42,6 +42,10 @@ pub struct Summary {
     /// Sequences where most transcripts have internal stops: (seqid, transcripts
     /// with internal stops, transcripts, genetic code used).
     pub stop_heavy: Vec<(String, usize, usize, u8)>,
+    /// RNA edits applied (summed over transcripts), and edits not applied because
+    /// the genome base is not `edited_from`.
+    pub edits_applied: usize,
+    pub edit_mismatches: usize,
 }
 
 /// Sequences flagged by [`note_stops`].
@@ -97,6 +101,8 @@ where
         .map(|_| AtomicBool::new(false))
         .collect();
     let duplicates = AtomicUsize::new(0);
+    let has_edits = ann.transcripts.iter().any(|t| !t.edits.is_empty());
+    let (edits_ok, edits_bad) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let state = Mutex::new(Ordered {
         next: 0,
         pending: BTreeMap::new(),
@@ -116,12 +122,18 @@ where
                             if seen[s as usize].swap(true, Relaxed) {
                                 duplicates.fetch_add(1, Relaxed);
                             } else {
-                                work(
-                                    &ann.seqids[s as usize],
-                                    &rec.seq,
-                                    &ann.by_seqid[s as usize],
-                                    &mut buf,
-                                );
+                                let tids = &ann.by_seqid[s as usize];
+                                if has_edits {
+                                    for &t in tids {
+                                        let t = &ann.transcripts[t as usize];
+                                        if t.fits(rec.seq.len()) {
+                                            let (ok, bad) = t.check_edits(&rec.seq);
+                                            edits_ok.fetch_add(ok, Relaxed);
+                                            edits_bad.fetch_add(bad, Relaxed);
+                                        }
+                                    }
+                                }
+                                work(&ann.seqids[s as usize], &rec.seq, tids, &mut buf);
                             }
                         }
                         None if all_records => work(&rec.id, &rec.seq, &[], &mut buf),
@@ -164,6 +176,8 @@ where
     Ok(Summary {
         missing,
         duplicate_records: duplicates.into_inner(),
+        edits_applied: edits_ok.into_inner(),
+        edit_mismatches: edits_bad.into_inner(),
         ..Default::default()
     })
 }
@@ -376,6 +390,8 @@ struct Row<'a> {
     code: &'a GeneticCode,
     start: usize,
     end: usize,
+    /// The transcript's strand, or the segment's in per-CDS mode.
+    strand: Strand,
     n_cds: usize,
     longest: bool,
 }
@@ -394,7 +410,7 @@ fn stat_row(buf: &mut Vec<u8>, r: &Row, s: &CdsStats, deg: Degeneracy) {
     push_comp4(buf, &s.whole());
     push_comp4(buf, &s.pos[2]);
     buf.push(b'\t');
-    buf.push(r.t.strand.symbol());
+    buf.push(r.strand.symbol());
     for v in [r.n_cds, s.len, s.n_codons] {
         buf.push(b'\t');
         push_uint(buf, v as u64);
@@ -468,6 +484,7 @@ where
                     code,
                     start: t.start(),
                     end: t.end(),
+                    strand: t.strand,
                     n_cds: t.segments.len(),
                     longest: keep[k],
                 };
@@ -481,13 +498,13 @@ where
                 } else {
                     let mut any_stop = false;
                     row.n_cds = 1;
-                    for seg in t.segments_5to3() {
-                        cds.clear();
-                        seg.extract_into(contig, t.strand, &mut cds);
+                    for (k, seg) in t.segments.iter().enumerate() {
+                        t.segment_into(k, contig, &mut cds);
                         let s = CdsStats::compute(&cds, seg.phase.unwrap_or(0) as usize);
                         any_stop |= s.internal_stops(code) > 0;
                         row.start = seg.start;
                         row.end = seg.end;
+                        row.strand = seg.strand;
                         stat_row(buf, &row, &s, opts.degeneracy);
                         rows += 1;
                     }
@@ -626,9 +643,8 @@ where
                     recs += 1;
                 } else {
                     let mut any_stop = false;
-                    for (k, seg) in t.segments_5to3().enumerate() {
-                        cds.clear();
-                        seg.extract_into(contig, t.strand, &mut cds);
+                    for (k, seg) in t.segments.iter().enumerate() {
+                        t.segment_into(k, contig, &mut cds);
                         fasta_header(
                             buf,
                             &t.id,
@@ -637,7 +653,7 @@ where
                             seqid,
                             seg.start,
                             seg.end,
-                            t.strand,
+                            seg.strand,
                         );
                         any_stop |= fasta_body(buf, &cds, seg.phase.unwrap_or(0) as usize, protein);
                         recs += 1;

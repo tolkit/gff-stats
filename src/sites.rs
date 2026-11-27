@@ -67,18 +67,33 @@ impl SiteCounts {
 pub const SITES_HEADER: &str = "#seqid\tstart\tend\tgene\tfold\tstrand\n";
 
 // A site is packed into a u64 as position (35 bits, sequences up to 34 Gb) |
-// index of its transcript in the sequence's list (26 bits) | class (3 bits),
-// so sorting the keys groups the CDS covering each base, in GFF order.
-const POS_SHIFT: u32 = 29;
-const LOCAL_BITS: u32 = 26;
+// index of its transcript in the sequence's list (24 bits) | strand of its CDS
+// segment (2 bits) | class (3 bits), so sorting the keys groups the CDS covering
+// each base, in GFF order.
+const STRAND_SHIFT: u32 = 3;
+const LOCAL_SHIFT: u32 = 5;
+const LOCAL_BITS: u32 = 24;
 const LOCAL_MASK: u64 = (1 << LOCAL_BITS) - 1;
+const POS_SHIFT: u32 = 29;
+const STRAND_SYMBOL: [u8; 3] = *b"+-.";
 
-/// 0-based genomic coordinate of each base of `t`'s spliced CDS, 5'->3'.
+fn strand_code(s: Strand) -> u64 {
+    match s {
+        Strand::Forward => 0,
+        Strand::Reverse => 1,
+        Strand::Unknown => 2,
+    }
+}
+
+/// For each base of `t`'s spliced CDS, 5'->3': its 0-based genomic coordinate
+/// shifted left by 2, or'd with the strand code of its segment (segments of a
+/// trans-spliced transcript can be on different strands).
 fn genomic_positions(t: &Transcript, out: &mut Vec<u64>) {
     out.clear();
     for s in t.segments_5to3() {
-        let r = (s.start as u64 - 1)..(s.end as u64);
-        if t.strand == Strand::Reverse {
+        let code = strand_code(s.strand);
+        let r = ((s.start as u64 - 1)..(s.end as u64)).map(|p| (p << 2) | code);
+        if s.strand == Strand::Reverse {
             out.extend(r.rev());
         } else {
             out.extend(r);
@@ -142,7 +157,7 @@ fn collect(ann: &Annotation, contig: &[u8], tids: &[u32], opts: &SiteOptions) ->
             }
         }
         let run = c.keys.len();
-        let local = (k as u64) << 3;
+        let local = (k as u64) << LOCAL_SHIFT;
         for (&[a, b, x], p) in codons.iter().zip(sites) {
             let Some(i) = dna::codon_index(a, b, x) else {
                 continue;
@@ -152,7 +167,9 @@ fn collect(ann: &Annotation, contig: &[u8], tids: &[u32], opts: &SiteOptions) ->
             }
             let f = &code.fold[i];
             for j in 0..3 {
-                c.keys.push((p[j] << POS_SHIFT) | local | f[j] as u64);
+                let (pos, strand) = (p[j] >> 2, p[j] & 3);
+                c.keys
+                    .push((pos << POS_SHIFT) | local | (strand << STRAND_SHIFT) | f[j] as u64);
             }
         }
         // ascending runs per transcript make the (stable, run-adaptive) sort cheap
@@ -219,11 +236,12 @@ fn write_sites(
             let f = (keys[i] & 7) as u8;
             lo = lo.min(f);
             hi = hi.max(f);
-            let t = &ann.transcripts[tids[((keys[i] >> 3) & LOCAL_MASK) as usize] as usize];
+            let t =
+                &ann.transcripts[tids[((keys[i] >> LOCAL_SHIFT) & LOCAL_MASK) as usize] as usize];
             if !genes.contains(&t.gene) {
                 genes.push(t.gene);
             }
-            let s = t.strand.symbol();
+            let s = STRAND_SYMBOL[((keys[i] >> STRAND_SHIFT) & 3) as usize];
             strand = if strand == 0 || strand == s { s } else { b'.' };
             i += 1;
         }
@@ -486,6 +504,39 @@ c\t.\tCDS\t1\t9\t.\t+\t0\tParent=t2
         // TGG 000, CCT 004, GGT 004 from genomic base 2 (0-based 1)
         assert_eq!(lines.len(), 9);
         assert_eq!(lines[0], "c\t1\t2\tt1\t0\t+");
+        assert_eq!(c.classified, [7, 0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn trans_spliced_sites_keep_their_segment_strand() {
+        // exon 1 (+) 1-6 ATG GCC, exon 2 (-) 13-18 revcomp(TTATCC) = GGA TAA
+        let fa = b">c\nATGGCCnnnnnnTTATCC\n";
+        let gff = b"c\t.\tCDS\t13\t18\t.\t-\t0\tParent=t;exon_number=2
+c\t.\tCDS\t1\t6\t.\t+\t0\tParent=t;exon_number=1
+";
+        let (lines, c) = run(fa, gff, |_| {});
+        // ATG GCC on '+' (0 0 0 0 0 4), GGA on '-' at genomic 18, 17, 16 (0 0 4)
+        let got: Vec<(&str, &str, &str)> = lines
+            .iter()
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                (f[1], f[4], f[5])
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("0", "0", "+"),
+                ("1", "0", "+"),
+                ("2", "0", "+"),
+                ("3", "0", "+"),
+                ("4", "0", "+"),
+                ("5", "4", "+"),
+                ("15", "4", "-"),
+                ("16", "0", "-"),
+                ("17", "0", "-")
+            ]
+        );
         assert_eq!(c.classified, [7, 0, 0, 0, 2]);
     }
 

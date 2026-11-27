@@ -80,7 +80,7 @@ fn tab_uint(buf: &mut Vec<u8>, v: u64) {
 fn window_of_bases(t: &Transcript, window: usize, out: &mut Vec<u32>) {
     out.clear();
     for s in t.segments_5to3() {
-        if t.strand == Strand::Reverse {
+        if s.strand == Strand::Reverse {
             let mut p = s.end;
             while p >= s.start {
                 let b = (p - 1) / window;

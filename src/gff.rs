@@ -3,7 +3,10 @@
 //! those, their own `ID`.
 //!
 //! Grouping does not depend on line order: CDS lines of one transcript may be
-//! interleaved with exons, UTRs or other transcripts.
+//! interleaved with exons, UTRs or other transcripts. Segments are joined in
+//! `exon_number` order when every CDS line of a transcript has a distinct one, so
+//! trans-spliced genes (exons out of genomic order, or on both strands) are
+//! assembled correctly; otherwise in coordinate order.
 
 use crate::dna;
 use anyhow::{bail, Result};
@@ -11,7 +14,7 @@ use std::collections::HashMap;
 use std::io::BufRead;
 
 /// Strand of a feature.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Strand {
     Forward,
     Reverse,
@@ -29,7 +32,8 @@ impl Strand {
     }
 }
 
-/// One CDS line: 1-based, inclusive coordinates and its phase (column 8).
+/// One CDS line: 1-based, inclusive coordinates, phase (column 8), strand, and
+/// its `exon_number` attribute if it has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Segment {
     pub start: usize,
@@ -37,6 +41,9 @@ pub struct Segment {
     /// Bases to skip at the 5' end (in the direction of transcription) to reach the
     /// first complete codon. `None` for `.`.
     pub phase: Option<u8>,
+    pub strand: Strand,
+    /// Position in transcription order (`exon_number`).
+    pub rank: Option<u32>,
 }
 
 #[allow(clippy::len_without_is_empty)] // a segment always has length >= 1
@@ -45,14 +52,23 @@ impl Segment {
         self.end - self.start + 1
     }
 
-    /// Append this segment's sequence, oriented 5'->3' for `strand`, to `out`.
-    pub fn extract_into(&self, contig: &[u8], strand: Strand, out: &mut Vec<u8>) {
+    /// Append this segment's sequence, oriented 5'->3' on its strand, to `out`.
+    pub fn extract_into(&self, contig: &[u8], out: &mut Vec<u8>) {
         let s = &contig[self.start - 1..self.end];
-        match strand {
+        match self.strand {
             Strand::Reverse => dna::revcomp_into(s, out),
             _ => out.extend_from_slice(s),
         }
     }
+}
+
+/// An RNA edit in a transcript's CDS: its genomic position (1-based) and the base
+/// before and after editing, in the transcript's sense (`C` -> `T` for C-to-U).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Edit {
+    pub pos: usize,
+    pub from: u8,
+    pub to: u8,
 }
 
 /// The CDS segments sharing one parent.
@@ -63,17 +79,22 @@ pub struct Transcript {
     pub gene: u32,
     /// Index into [`Annotation::seqids`].
     pub seqid: u32,
+    /// Strand of the segments; `Unknown` also for a trans-spliced transcript with
+    /// segments on both strands.
     pub strand: Strand,
     /// Genetic code from a `transl_table=N` attribute on the transcript's CDS lines.
     pub transl_table: Option<u8>,
-    /// Sorted by genomic start.
+    /// In transcription (5'->3') order: by `exon_number` when every segment has a
+    /// distinct one, otherwise by coordinate (descending on the minus strand).
     pub segments: Vec<Segment>,
+    /// RNA edits inside the CDS (only read with [`ParseOptions::edits`]), by position.
+    pub edits: Vec<Edit>,
 }
 
 impl Transcript {
     /// Lowest start coordinate (1-based).
     pub fn start(&self) -> usize {
-        self.segments[0].start
+        self.segments.iter().map(|s| s.start).min().unwrap_or(0)
     }
 
     /// Highest end coordinate (1-based, inclusive).
@@ -88,9 +109,7 @@ impl Transcript {
 
     /// Segments in transcription (5'->3') order.
     pub fn segments_5to3(&self) -> impl Iterator<Item = &Segment> {
-        let n = self.segments.len();
-        let rev = self.strand == Strand::Reverse;
-        (0..n).map(move |k| &self.segments[if rev { n - 1 - k } else { k }])
+        self.segments.iter()
     }
 
     /// Phase of the 5'-most segment (0 when unspecified).
@@ -112,9 +131,100 @@ impl Transcript {
         out.clear();
         out.reserve(self.cds_len());
         for s in self.segments_5to3() {
-            s.extract_into(contig, self.strand, out);
+            s.extract_into(contig, out);
+        }
+        if !self.edits.is_empty() {
+            self.apply_edits(out);
         }
     }
+
+    /// Write segment `k` (index into `segments`), with its edits, into `out`
+    /// (cleared first).
+    pub fn segment_into(&self, k: usize, contig: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        let s = &self.segments[k];
+        s.extract_into(contig, out);
+        for e in &self.edits {
+            if s.start <= e.pos && e.pos <= s.end {
+                let i = if s.strand == Strand::Reverse {
+                    s.end - e.pos
+                } else {
+                    e.pos - s.start
+                };
+                edit_base(&mut out[i], e);
+            }
+        }
+    }
+
+    /// Offset of genomic position `pos` in the spliced CDS, if a segment holds it.
+    fn cds_offset(&self, pos: usize) -> Option<usize> {
+        let mut acc = 0;
+        for s in &self.segments {
+            if s.start <= pos && pos <= s.end {
+                return Some(
+                    acc + if s.strand == Strand::Reverse {
+                        s.end - pos
+                    } else {
+                        pos - s.start
+                    },
+                );
+            }
+            acc += s.len();
+        }
+        None
+    }
+
+    /// Apply the edits to this transcript's spliced CDS.
+    fn apply_edits(&self, cds: &mut [u8]) {
+        for e in &self.edits {
+            if let Some(b) = self.cds_offset(e.pos).and_then(|i| cds.get_mut(i)) {
+                edit_base(b, e);
+            }
+        }
+    }
+
+    /// How many edits match the genome (the transcript-sense base is
+    /// `edited_from`) and how many do not; only matching edits are applied.
+    pub fn check_edits(&self, contig: &[u8]) -> (usize, usize) {
+        let mut ok = 0;
+        for e in &self.edits {
+            let s = self
+                .segments
+                .iter()
+                .find(|s| s.start <= e.pos && e.pos <= s.end);
+            let Some(s) = s else { continue };
+            let Some(&g) = contig.get(e.pos - 1) else {
+                continue;
+            };
+            let b = if s.strand == Strand::Reverse {
+                dna::COMPLEMENT[g as usize]
+            } else {
+                g
+            };
+            ok += (b.to_ascii_uppercase() == e.from) as usize;
+        }
+        (ok, self.edits.len() - ok)
+    }
+}
+
+/// Replace `b` by the edited base if it is the base the edit expects.
+fn edit_base(b: &mut u8, e: &Edit) {
+    if b.to_ascii_uppercase() == e.from {
+        *b = if b.is_ascii_lowercase() {
+            e.to.to_ascii_lowercase()
+        } else {
+            e.to
+        };
+    }
+}
+
+/// What to read besides CDS lines.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParseOptions {
+    /// Read RNA edits: features of any type with `edited_from=` and `edited_to=`
+    /// attributes (as poa writes them on `sequence_alteration` lines), attached to
+    /// the transcript whose CDS `ID` (or transcript ID) is their `Parent`.
+    pub edits: bool,
 }
 
 /// Counters collected while parsing, for warnings.
@@ -127,8 +237,19 @@ pub struct ParseReport {
     pub unnamed: usize,
     /// CDS lines with several comma-separated parents.
     pub multi_parent: usize,
-    /// Parent IDs reused on another sequence or strand (kept as separate transcripts).
+    /// Parent IDs reused on another sequence, or with CDS on both strands but no
+    /// `exon_number` on every line (kept as separate transcripts).
     pub split_ids: usize,
+    /// Transcripts joined in `exon_number` order with segments on both strands.
+    pub mixed_strand: usize,
+    /// Transcripts on one strand whose `exon_number` order is not coordinate order.
+    pub reordered: usize,
+    /// Edit features read (with [`ParseOptions::edits`]).
+    pub edits: usize,
+    /// ... attached to at least one transcript.
+    pub edits_attached: usize,
+    /// Edit lines that could not be read (not one base, no strand, bad bases).
+    pub edits_bad: usize,
     /// Genes with transcripts on more than one sequence.
     pub split_genes: usize,
 }
@@ -182,6 +303,18 @@ struct Builder {
     parents: HashMap<Vec<u8>, (Vec<u8>, bool)>,
     /// GTF gene_id per transcript.
     gtf_gene: Vec<Option<Vec<u8>>>,
+    /// CDS `ID` -> transcripts (only with edits).
+    cds_ids: HashMap<Vec<u8>, Vec<u32>>,
+    edits: Vec<RawEdit>,
+}
+
+/// An edit line before it is attached to transcripts.
+struct RawEdit {
+    seqid: Vec<u8>,
+    pos: usize,
+    strand: Strand,
+    parent: Vec<u8>,
+    edit: Edit,
 }
 
 /// Follow Parent links up from `id` to the first gene-typed feature, or to the
@@ -195,6 +328,27 @@ fn resolve_gene<'a>(parents: &'a HashMap<Vec<u8>, (Vec<u8>, bool)>, id: &'a [u8]
         }
     }
     cur
+}
+
+/// Does every segment have an `exon_number`, all different?
+fn ranked(segs: &[Segment]) -> bool {
+    let mut r = Vec::with_capacity(segs.len());
+    for s in segs {
+        match s.rank {
+            Some(x) => r.push(x),
+            None => return false,
+        }
+    }
+    r.sort_unstable();
+    r.windows(2).all(|w| w[0] != w[1])
+}
+
+/// Coordinate-sorted segments of one strand into transcription order.
+fn coordinate_order(segs: &mut [Segment]) {
+    segs.sort_unstable_by_key(|s| (s.start, s.end));
+    if segs.first().is_some_and(|s| s.strand == Strand::Reverse) {
+        segs.reverse();
+    }
 }
 
 impl Builder {
@@ -220,6 +374,7 @@ impl Builder {
             strand,
             transl_table: None,
             segments: Vec::with_capacity(4),
+            edits: Vec::new(),
         });
         self.gtf_gene.push(None);
         self.ann.by_seqid[seqid as usize].push(t);
@@ -242,6 +397,77 @@ impl Builder {
             if !id.is_empty() && !p.is_empty() && !self.parents.contains_key(id) {
                 self.parents
                     .insert(id.to_vec(), (p.to_vec(), is_gene_type(ftype)));
+            }
+        }
+    }
+
+    /// Put each transcript's segments in transcription order: by `exon_number` when
+    /// every segment has a distinct one (which may mix strands: trans-splicing),
+    /// else by coordinate. A transcript on both strands without exon numbers is
+    /// split into one transcript per strand.
+    fn order_segments(&mut self) {
+        let n = self.ann.transcripts.len();
+        for i in 0..n {
+            let t = &mut self.ann.transcripts[i];
+            t.segments.sort_unstable();
+            t.segments.dedup();
+            let first = t.segments[0].strand;
+            let single = t.segments.iter().all(|s| s.strand == first);
+            if ranked(&t.segments) {
+                let mut coord = t.segments.clone();
+                coordinate_order(&mut coord);
+                t.segments.sort_by_key(|s| s.rank);
+                if single {
+                    t.strand = first;
+                    self.ann.report.reordered += (coord != t.segments) as usize;
+                } else {
+                    t.strand = Strand::Unknown;
+                    self.ann.report.mixed_strand += 1;
+                }
+                continue;
+            }
+            if single {
+                t.strand = first;
+                coordinate_order(&mut t.segments);
+                continue;
+            }
+            // both strands, no usable exon numbers: one transcript per strand,
+            // keeping the strand seen first on this transcript's index
+            let keep = t.strand;
+            let all = std::mem::take(&mut t.segments);
+            let (seqid, id, table) = (t.seqid, t.id.clone(), t.transl_table);
+            let mut strands: Vec<Strand> = all.iter().map(|s| s.strand).collect();
+            strands.sort_unstable();
+            strands.dedup();
+            let slot = &mut self.ann.by_seqid[seqid as usize];
+            let mut at = slot
+                .iter()
+                .position(|&x| x as usize == i)
+                .unwrap_or(slot.len() - 1);
+            for strand in strands {
+                let mut segs: Vec<Segment> =
+                    all.iter().filter(|s| s.strand == strand).copied().collect();
+                coordinate_order(&mut segs);
+                if strand == keep {
+                    let t = &mut self.ann.transcripts[i];
+                    t.segments = segs;
+                    t.strand = strand;
+                    continue;
+                }
+                let k = self.ann.transcripts.len() as u32;
+                self.ann.transcripts.push(Transcript {
+                    id: id.clone(),
+                    gene: u32::MAX,
+                    seqid,
+                    strand,
+                    transl_table: table,
+                    segments: segs,
+                    edits: Vec::new(),
+                });
+                self.gtf_gene.push(self.gtf_gene[i].clone());
+                at += 1;
+                self.ann.by_seqid[seqid as usize].insert(at, k);
+                self.ann.report.split_ids += 1;
             }
         }
     }
@@ -278,18 +504,24 @@ impl Builder {
         }
     }
 
-    fn add(&mut self, id: &[u8], attrs: &CdsAttrs, seqid: u32, strand: Strand, seg: Segment) {
+    fn add(
+        &mut self,
+        id: &[u8],
+        attrs: &CdsAttrs,
+        seqid: u32,
+        strand: Strand,
+        seg: Segment,
+    ) -> u32 {
         let t = match self.keys.get(id) {
             Some(&t) => {
                 let tr = &self.ann.transcripts[t as usize];
-                if tr.seqid == seqid && tr.strand == strand {
+                if tr.seqid == seqid {
                     t
                 } else {
-                    // same parent on another sequence/strand: keep it apart
+                    // same parent on another sequence: keep it apart
                     let mut alt = id.to_vec();
                     alt.push(0);
                     alt.extend_from_slice(&seqid.to_le_bytes());
-                    alt.push(strand.symbol());
                     match self.keys.get(&alt) {
                         Some(&t) => t,
                         None => {
@@ -309,6 +541,99 @@ impl Builder {
         if tr.transl_table.is_none() {
             tr.transl_table = attrs.transl_table;
         }
+        t
+    }
+
+    /// Read an edit line (start, end, strand and attribute columns).
+    fn add_edit(&mut self, seqid: &[u8], start: &[u8], end: &[u8], strand: &[u8], attrs: &[u8]) {
+        self.ann.report.edits += 1;
+        let (mut parent, mut from, mut to) = (None, None, None);
+        for field in attrs.split(|&b| b == b';') {
+            let f = trim(field);
+            if let Some(v) = f.strip_prefix(b"Parent=") {
+                parent = v.split(|&c| c == b',').next();
+            } else if let Some(v) = f.strip_prefix(b"edited_from=") {
+                from = edit_letter(v);
+            } else if let Some(v) = f.strip_prefix(b"edited_to=") {
+                to = edit_letter(v);
+            }
+        }
+        let strand = match strand {
+            b"+" => Some(Strand::Forward),
+            b"-" => Some(Strand::Reverse),
+            _ => None,
+        };
+        match (parse_pos(start), parse_pos(end), strand, parent, from, to) {
+            (Some(a), Some(b), Some(strand), Some(p), Some(from), Some(to)) if a == b && a > 0 => {
+                self.edits.push(RawEdit {
+                    seqid: seqid.to_vec(),
+                    pos: a,
+                    strand,
+                    parent: p.to_vec(),
+                    edit: Edit { pos: a, from, to },
+                });
+            }
+            _ => self.ann.report.edits_bad += 1,
+        }
+    }
+
+    /// Attach edits to the transcripts whose CDS ID or transcript ID is their
+    /// Parent, and whose segment on the edit's strand contains the position.
+    fn attach_edits(&mut self) {
+        let mut by_id: HashMap<&[u8], Vec<u32>> = HashMap::new();
+        for (i, t) in self.ann.transcripts.iter().enumerate() {
+            by_id.entry(t.id.as_bytes()).or_default().push(i as u32);
+        }
+        let mut targets: Vec<(u32, Edit)> = Vec::new();
+        for e in &self.edits {
+            let Some(&sidx) = self.ann.seqid_map.get(&e.seqid) else {
+                continue;
+            };
+            // transcript IDs the parent names: CDS ID -> its transcripts, or itself
+            let mut names: Vec<&[u8]> = self
+                .cds_ids
+                .get(&e.parent)
+                .into_iter()
+                .flatten()
+                .map(|&t| self.ann.transcripts[t as usize].id.as_bytes())
+                .collect();
+            names.push(&e.parent);
+            names.sort_unstable();
+            names.dedup();
+            let before = targets.len();
+            for name in names {
+                for &t in by_id.get(name).into_iter().flatten() {
+                    let tr = &self.ann.transcripts[t as usize];
+                    let inside = tr.seqid == sidx
+                        && tr
+                            .segments
+                            .iter()
+                            .any(|s| s.strand == e.strand && s.start <= e.pos && e.pos <= s.end);
+                    if inside {
+                        targets.push((t, e.edit));
+                    }
+                }
+            }
+            self.ann.report.edits_attached += (targets.len() > before) as usize;
+        }
+        for (t, e) in targets {
+            self.ann.transcripts[t as usize].edits.push(e);
+        }
+        for t in &mut self.ann.transcripts {
+            t.edits.sort_unstable();
+            t.edits.dedup();
+        }
+    }
+}
+
+/// A base letter of an edit (`U` read as `T`).
+fn edit_letter(v: &[u8]) -> Option<u8> {
+    match trim(v) {
+        [b] if b"ACGTUacgtu".contains(b) => Some(match b.to_ascii_uppercase() {
+            b'U' => b'T',
+            x => x,
+        }),
+        _ => None,
     }
 }
 
@@ -352,10 +677,14 @@ fn gtf_value(v: &[u8]) -> &[u8] {
 /// What a CDS line's attributes say about its transcript.
 struct CdsAttrs<'a> {
     key: Key<'a>,
+    /// The CDS line's own `ID`.
+    id: Option<&'a [u8]>,
     /// GTF gene_id.
     gene: Option<&'a [u8]>,
     /// `transl_table=N` (NCBI GFF3).
     transl_table: Option<u8>,
+    /// `exon_number=N` (GFF3) or `exon_number "N"` (GTF).
+    rank: Option<u32>,
 }
 
 /// Read a CDS line's attribute column.
@@ -365,6 +694,7 @@ fn cds_attrs(attrs: &[u8]) -> Result<CdsAttrs<'_>, String> {
     let mut gtf = None;
     let mut gene = None;
     let mut table = None;
+    let mut rank = None;
     for field in attrs.split(|&b| b == b';') {
         let f = trim(field);
         if let Some(v) = f.strip_prefix(b"Parent=") {
@@ -380,6 +710,11 @@ fn cds_attrs(attrs: &[u8]) -> Result<CdsAttrs<'_>, String> {
                 .filter(|&n| n <= 255)
                 .ok_or_else(|| format!("invalid transl_table '{}'", String::from_utf8_lossy(v)))?;
             table = Some(n as u8);
+        } else if let Some(v) = f
+            .strip_prefix(b"exon_number=")
+            .or_else(|| f.strip_prefix(b"exon_number "))
+        {
+            rank = parse_pos(gtf_value(v)).and_then(|n| u32::try_from(n).ok());
         }
     }
     let key = match (parent, gtf.or(id)) {
@@ -389,19 +724,28 @@ fn cds_attrs(attrs: &[u8]) -> Result<CdsAttrs<'_>, String> {
     };
     Ok(CdsAttrs {
         key,
+        id,
         gene,
         transl_table: table,
+        rank,
     })
 }
 
 /// Parse a GFF3/GTF stream, keeping CDS features. Parsing stops at a `##FASTA`
 /// directive.
-pub fn parse<R: BufRead>(mut r: R) -> Result<Annotation> {
+pub fn parse<R: BufRead>(r: R) -> Result<Annotation> {
+    parse_with(r, ParseOptions::default())
+}
+
+/// [`parse`], optionally reading RNA edits too.
+pub fn parse_with<R: BufRead>(mut r: R, opts: ParseOptions) -> Result<Annotation> {
     let mut b = Builder {
         ann: Annotation::default(),
         keys: HashMap::new(),
         parents: HashMap::new(),
         gtf_gene: Vec::new(),
+        cds_ids: HashMap::new(),
+        edits: Vec::new(),
     };
     let mut line = Vec::with_capacity(4096);
     let mut lineno = 0usize;
@@ -434,8 +778,19 @@ pub fn parse<R: BufRead>(mut r: R) -> Result<Annotation> {
             Some(b"CDS") => {}
             Some(ftype) => {
                 if !LEAF_TYPES.contains(&ftype) {
-                    if let Some(attrs) = cols.nth(5) {
+                    let (start, end) = (cols.next(), cols.next());
+                    let (_score, strand, _phase) = (cols.next(), cols.next(), cols.next());
+                    if let Some(attrs) = cols.next() {
                         b.add_parent_link(ftype, attrs);
+                        if opts.edits && attrs.windows(10).any(|w| w == b"edited_to=") {
+                            b.add_edit(
+                                seqid,
+                                start.unwrap_or_default(),
+                                end.unwrap_or_default(),
+                                strand.unwrap_or_default(),
+                                attrs,
+                            );
+                        }
                     }
                 }
                 continue;
@@ -478,7 +833,6 @@ pub fn parse<R: BufRead>(mut r: R) -> Result<Annotation> {
                 String::from_utf8_lossy(p)
             ),
         };
-        let seg = Segment { start, end, phase };
 
         let sidx = if last_sidx != u32::MAX && seqid == last_seqid.as_slice() {
             last_sidx
@@ -490,16 +844,28 @@ pub fn parse<R: BufRead>(mut r: R) -> Result<Annotation> {
         };
 
         let a = cds_attrs(attrs).map_err(|e| anyhow::anyhow!("GFF line {lineno}: {e}"))?;
+        let seg = Segment {
+            start,
+            end,
+            phase,
+            strand,
+            rank: a.rank,
+        };
         match a.key {
             Key::Parents(ps) => {
                 if ps.contains(&b',') {
                     b.ann.report.multi_parent += 1;
                 }
                 for p in ps.split(|&c| c == b',').filter(|p| !p.is_empty()) {
-                    b.add(p, &a, sidx, strand, seg);
+                    let t = b.add(p, &a, sidx, strand, seg);
+                    if let (true, Some(id)) = (opts.edits, a.id) {
+                        b.cds_ids.entry(id.to_vec()).or_default().push(t);
+                    }
                 }
             }
-            Key::Single(id) => b.add(id, &a, sidx, strand, seg),
+            Key::Single(id) => {
+                b.add(id, &a, sidx, strand, seg);
+            }
             Key::None => {
                 b.ann.report.unnamed += 1;
                 let name = format!("{}:{}-{}", String::from_utf8_lossy(seqid), start, end);
@@ -509,9 +875,9 @@ pub fn parse<R: BufRead>(mut r: R) -> Result<Annotation> {
     }
     b.ann.report.lines = lineno;
 
-    for t in &mut b.ann.transcripts {
-        t.segments.sort_unstable();
-        t.segments.dedup();
+    b.order_segments();
+    if opts.edits {
+        b.attach_edits();
     }
     b.resolve_genes();
     Ok(b.ann)
@@ -652,6 +1018,117 @@ c\t.\tCDS\t1\t9\t.\t+\t0\tParent=n1
         assert!(parse(&b"a\t.\tCDS\t5\t3\t.\t+\t0\tParent=t\n"[..]).is_err());
         assert!(parse(&b"a\t.\tCDS\t1\t3\t.\t+\t3\tParent=t\n"[..]).is_err());
         assert!(parse(&b"a\t.\tCDS\t1\t3\n"[..]).is_err());
+    }
+
+    fn spliced(gff: &[u8], contig: &[u8]) -> (Vec<Vec<u8>>, ParseReport, Vec<Strand>) {
+        let a = parse(gff).unwrap();
+        let mut seqs = Vec::new();
+        for t in &a.transcripts {
+            let mut out = Vec::new();
+            t.splice_into(contig, &mut out);
+            seqs.push(out);
+        }
+        let strands = a.transcripts.iter().map(|t| t.strand).collect();
+        (seqs, a.report, strands)
+    }
+
+    #[test]
+    fn trans_spliced_exons_on_both_strands() {
+        // exon 1 (+) at 1-6 = ATG GCC; exon 2 (-) at 13-18 = revcomp(TTATCC) = GGA TAA
+        let contig = b"ATGGCCnnnnnnTTATCC";
+        let gff = b"c\t.\tCDS\t13\t18\t.\t-\t0\tParent=t;exon_number=2
+c\t.\tCDS\t1\t6\t.\t+\t0\tParent=t;exon_number=1
+";
+        let (seqs, r, strands) = spliced(gff, contig);
+        assert_eq!(seqs, [b"ATGGCCGGATAA".to_vec()]);
+        assert_eq!(strands, [Strand::Unknown]);
+        assert_eq!((r.mixed_strand, r.split_ids), (1, 0));
+        // the same in GTF
+        let gtf =
+            b"c\tx\tCDS\t13\t18\t.\t-\t0\tgene_id \"g\"; transcript_id \"t\"; exon_number \"2\";
+c\tx\tCDS\t1\t6\t.\t+\t0\tgene_id \"g\"; transcript_id \"t\"; exon_number \"1\";
+";
+        assert_eq!(spliced(gtf, contig).0, seqs);
+        // without exon numbers: one transcript per strand, as before
+        let plain = b"c\t.\tCDS\t1\t6\t.\t+\t0\tParent=t\nc\t.\tCDS\t13\t18\t.\t-\t0\tParent=t\n";
+        let (seqs, r, strands) = spliced(plain, contig);
+        assert_eq!(seqs, [b"ATGGCC".to_vec(), b"GGATAA".to_vec()]);
+        assert_eq!(strands, [Strand::Forward, Strand::Reverse]);
+        assert_eq!((r.mixed_strand, r.split_ids), (0, 1));
+    }
+
+    #[test]
+    fn exon_number_order_beats_coordinate_order() {
+        // minus strand, but exon 1 lies upstream of exon 2 in the genome (as in
+        // plant mitochondrial nad5): exon 1 = revcomp(GGCCAT) = ATG GCC at 1-6,
+        // exon 2 = revcomp(TTATCC) = GGA TAA at 13-18
+        let contig = b"GGCCATnnnnnnTTATCC";
+        let gff = b"c\t.\tCDS\t1\t6\t.\t-\t0\tParent=t;exon_number=1
+c\t.\tCDS\t13\t18\t.\t-\t0\tParent=t;exon_number=2
+";
+        let (seqs, r, strands) = spliced(gff, contig);
+        assert_eq!(seqs, [b"ATGGCCGGATAA".to_vec()]);
+        assert_eq!(strands, [Strand::Reverse]);
+        assert_eq!(r.reordered, 1);
+        // coordinate order joins them the other way round
+        let plain = b"c\t.\tCDS\t1\t6\t.\t-\t0\tParent=t\nc\t.\tCDS\t13\t18\t.\t-\t0\tParent=t\n";
+        assert_eq!(spliced(plain, contig).0, [b"GGATAAATGGCC".to_vec()]);
+        // numbers that agree with coordinate order change nothing
+        let agree = b"c\t.\tCDS\t1\t6\t.\t-\t0\tParent=t;exon_number=2
+c\t.\tCDS\t13\t18\t.\t-\t0\tParent=t;exon_number=1
+";
+        let (seqs, r, _) = spliced(agree, contig);
+        assert_eq!(seqs, [b"GGATAAATGGCC".to_vec()]);
+        assert_eq!(r.reordered, 0);
+        // duplicate numbers fall back to coordinate order
+        let dup = b"c\t.\tCDS\t1\t6\t.\t-\t0\tParent=t;exon_number=1
+c\t.\tCDS\t13\t18\t.\t-\t0\tParent=t;exon_number=1
+";
+        assert_eq!(spliced(dup, contig).0, [b"GGATAAATGGCC".to_vec()]);
+    }
+
+    #[test]
+    fn rna_edits_are_applied_in_the_transcripts_sense() {
+        let edits = ParseOptions { edits: true };
+        // ACG TTT CGG TAA (T F R *); C-to-U at 2 and 7 gives ATG TTT TGG TAA
+        // (M F W *); the edit at 5 expects C but the genome has T
+        let contig = b"ACGTTTCGGTAA";
+        let gff = b"c\t.\tmRNA\t1\t12\t.\t+\t.\tID=t
+c\t.\tCDS\t1\t6\t.\t+\t0\tID=cds-t;Parent=t
+c\t.\tCDS\t7\t12\t.\t+\t0\tID=cds-t;Parent=t
+c\t.\tsequence_alteration\t2\t2\t.\t+\t.\tID=e1;Parent=cds-t;edited_from=C;edited_to=T
+c\t.\tsequence_alteration\t7\t7\t.\t+\t.\tID=e2;Parent=t;edited_from=C;edited_to=U
+c\t.\tsequence_alteration\t5\t5\t.\t+\t.\tID=e3;Parent=cds-t;edited_from=C;edited_to=T
+c\t.\tsequence_alteration\t3\t3\t.\t+\t.\tID=e4;Parent=other;edited_from=G;edited_to=A
+";
+        let a = parse_with(&gff[..], edits).unwrap();
+        let t = &a.transcripts[0];
+        let mut out = Vec::new();
+        t.splice_into(contig, &mut out);
+        assert_eq!(out, b"ATGTTTTGGTAA");
+        assert_eq!(t.check_edits(contig), (2, 1));
+        assert_eq!((a.report.edits, a.report.edits_attached), (4, 3));
+        // per CDS line: the second segment carries the edit at 7
+        t.segment_into(1, contig, &mut out);
+        assert_eq!(out, b"TGGTAA");
+        // without the option, edits are not read
+        let plain = parse(&gff[..]).unwrap();
+        plain.transcripts[0].splice_into(contig, &mut out);
+        assert_eq!(out, contig);
+        assert_eq!(plain.report.edits, 0);
+
+        // the same transcript on the minus strand: edits at genomic 11 and 6 (G)
+        let contig = b"TTACCGAAACGT";
+        let gff = b"c\t.\tCDS\t1\t12\t.\t-\t0\tID=cds-r;Parent=r
+c\t.\tsequence_alteration\t11\t11\t.\t-\t.\tParent=cds-r;edited_from=C;edited_to=T
+c\t.\tsequence_alteration\t6\t6\t.\t-\t.\tParent=cds-r;edited_from=C;edited_to=T
+c\t.\tsequence_alteration\t4\t4\t.\t+\t.\tParent=cds-r;edited_from=C;edited_to=T
+";
+        let a = parse_with(&gff[..], edits).unwrap();
+        a.transcripts[0].splice_into(contig, &mut out);
+        assert_eq!(out, b"ATGTTTTGGTAA");
+        // the '+' edit is not on the CDS's strand
+        assert_eq!((a.report.edits, a.report.edits_attached), (3, 2));
     }
 
     #[test]

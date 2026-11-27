@@ -130,6 +130,11 @@ struct Common {
     /// take precedence over --table.
     #[arg(long, value_name = "SEQ=N", value_parser = parse_seq_table, value_delimiter = ',')]
     seq_table: Vec<(String, u8)>,
+    /// Apply RNA edits before computing anything: GFF features with edited_from= and
+    /// edited_to= attributes (e.g. poa's sequence_alteration lines, C to T in the
+    /// transcript's sense), whose Parent is a CDS ID or transcript ID.
+    #[arg(long)]
+    edits: bool,
 }
 
 fn parse_seq_table(s: &str) -> std::result::Result<(String, u8), String> {
@@ -212,8 +217,8 @@ impl From<Deg> for Degeneracy {
 
 fn load(c: &Common) -> Result<gff::Annotation> {
     let t = Instant::now();
-    let ann =
-        gff::parse(io::open(&c.gff)?).with_context(|| format!("parsing {}", c.gff.display()))?;
+    let ann = gff::parse_with(io::open(&c.gff)?, gff::ParseOptions { edits: c.edits })
+        .with_context(|| format!("parsing {}", c.gff.display()))?;
     if !c.quiet {
         let r = &ann.report;
         eprintln!(
@@ -239,7 +244,31 @@ fn load(c: &Common) -> Result<gff::Annotation> {
             );
         }
         if r.split_ids > 0 {
-            eprintln!("[-]\t{} parent IDs occur on more than one sequence/strand; kept as separate transcripts", r.split_ids);
+            eprintln!("[-]\t{} parent IDs occur on more than one sequence, or on both strands without exon_number attributes; kept as separate transcripts", r.split_ids);
+        }
+        if c.edits {
+            eprintln!(
+                "[+]\tRNA edits: {} read, {} in a transcript's CDS{}",
+                r.edits,
+                r.edits_attached,
+                if r.edits_bad > 0 {
+                    format!("; {} unreadable lines skipped", r.edits_bad)
+                } else {
+                    String::new()
+                }
+            );
+        }
+        if r.mixed_strand > 0 {
+            eprintln!(
+                "[+]\t{} trans-spliced transcripts with CDS on both strands joined in exon_number order",
+                r.mixed_strand
+            );
+        }
+        if r.reordered > 0 {
+            eprintln!(
+                "[+]\t{} transcripts joined in exon_number order, which differs from coordinate order",
+                r.reordered
+            );
         }
         if r.split_genes > 0 {
             eprintln!("[-]\t{} genes have transcripts on more than one sequence; --longest keeps one per gene per sequence", r.split_genes);
@@ -298,6 +327,20 @@ fn report(s: &Summary, spliced: bool, longest: bool, what: &str, t: Instant) {
             s.missing.len(),
             n,
             names.join(", ")
+        );
+    }
+    if s.edits_applied + s.edit_mismatches > 0 {
+        eprintln!(
+            "[+]\t{} RNA edits applied to CDS{}",
+            s.edits_applied,
+            if s.edit_mismatches > 0 {
+                format!(
+                    "; {} not applied because the genome base is not edited_from",
+                    s.edit_mismatches
+                )
+            } else {
+                String::new()
+            }
         );
     }
     if s.duplicate_records > 0 {
