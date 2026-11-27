@@ -69,14 +69,16 @@ Options:
   -T, --table <TABLE>            Genetic code (NCBI translation table): 1 standard, 2 vertebrate mitochondrial, 4 mould/protozoan mitochondrial and Mycoplasma, 5 invertebrate mitochondrial, 9 echinoderm/flatworm mitochondrial, 11 bacterial/archaeal/plastid, ... [default: 1]
       --seq-table <SEQ=N>        Genetic code for one sequence, e.g. MT=5 (repeatable or comma-separated). Takes precedence over transl_table=N attributes on CDS lines, which in turn take precedence over --table
       --edits                    Apply RNA edits before computing anything: GFF features with edited_from= and edited_to= attributes (e.g. poa's sequence_alteration lines, C to T in the transcript's sense), whose Parent is a CDS ID or transcript ID
+      --circular                 Treat every sequence as circular, so a CDS may cross the origin (end up to twice the sequence length). Sequences a GFF feature marks Is_circular=true are circular anyway
   -s, --spliced                  Join the CDS lines of each transcript (spliced CDS) instead of treating each CDS line separately
   -l, --longest                  Keep one isoform per gene: the longest CDS among isoforms with no internal stop codons and a whole number of codons (the longest overall if none qualifies)
   -d, --degeneracy <DEGENERACY>  Codons used for the degenerate-site (GC4) columns: four-fold degenerate codons, or those plus the other codons of amino acids with six or more codons (Leu, Ser, Arg in the standard code) [default: fourfold] [possible values: fourfold, sixfold]
   -h, --help                     Print help
 ```
 
-`gff-stats seq` takes the same `-g -f -s -l -o -t -q -T --seq-table --edits` options plus
-`-p/--protein`; `gff-stats sites` takes `-g -f -l -o -t -q -T --seq-table --edits` plus
+`gff-stats seq` takes the same `-g -f -s -l -o -t -q -T --seq-table --edits --circular`
+options plus `-p/--protein`; `gff-stats sites` takes `-g -f -l -o -t -q -T --seq-table
+--edits --circular` plus
 `--fold`, `-m/--merge`, `--drop-conflicts` and `--keep-stops`.
 
 Output is written in FASTA order and, within a sequence, in GFF order; it is the same for
@@ -122,6 +124,24 @@ genomic order or on both strands. A transcript with CDS on both strands has stra
 in `stat` and `seq` (per-CDS rows and `sites` lines keep each segment's strand). Without
 `exon_number`, CDS lines of one parent on both strands become one transcript per strand,
 and the stderr summary counts them and any transcripts whose exon numbers reorder them.
+
+Exons may also lie on different sequences, as in multipartite plant mitogenomes, whose
+*nad* genes can be trans-spliced from different chromosomes. When every CDS line of the
+parent has a distinct `exon_number`, the parts are joined into one transcript, reported on
+the sequence of its first exon: `stat` gives that sequence and the extent of the exons on
+it, `seq` headers list every exon (`>t gene=g a:1-6(+),b:4-9(-)`), and per-CDS rows,
+`sites` lines and `summary` windows place each exon on its own sequence. The FASTA is
+still read once: records linked by such transcripts are held back until all of them have
+arrived and then processed together, and output stays in FASTA order. If one of them is
+missing from the FASTA, the transcript is skipped. Without exon numbers, the parts stay
+separate transcripts, one per sequence.
+
+On a circular sequence, a CDS that crosses the origin is written with an end past the
+sequence length (up to twice it, the GFF3 convention), and gff-stats wraps it: the
+sequence, codon positions, `sites` coordinates and `summary` windows continue from the
+start of the sequence. A sequence is circular if any GFF feature on it carries
+`Is_circular=true` (as `region` lines from NCBI and poa do), or with `--circular` for all
+sequences. Elsewhere, a CDS past the end of its sequence is skipped and counted on stderr.
 
 `--edits` applies RNA edits before anything is computed. An edit is a one-base GFF
 feature of any type with `edited_from=` and `edited_to=` attributes, given in the
@@ -416,6 +436,7 @@ The command line also changed:
   window summaries, replacing `calculate_GC3_per_window.py`), `codons` command (codon
   usage and RSCU tables), ENC/GC3s columns in `stat`, genetic code tables
   (`-T`, `--seq-table`, `transl_table` attributes), `sites` command (0-, 2-, 3- and
-  4-fold sites as BED), trans-spliced genes joined in `exon_number` order, and RNA edits
+  4-fold sites as BED), trans-spliced genes joined in `exon_number` order (also across
+  sequences), circular sequences (`Is_circular=true`, `--circular`), and RNA edits
   (`--edits`).
 - The column `gc3_sker` was renamed `gc3_skew`.

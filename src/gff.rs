@@ -32,8 +32,33 @@ impl Strand {
     }
 }
 
-/// One CDS line: 1-based, inclusive coordinates, phase (column 8), strand, and
-/// its `exon_number` attribute if it has one.
+/// Sequences by annotation index: a batch of FASTA records, or a single contig.
+pub trait Seqs {
+    /// The sequence with index `seqid` in [`Annotation::seqids`], if available.
+    fn get(&self, seqid: u32) -> Option<&[u8]>;
+}
+
+/// A single contig answers for every index: enough for transcripts on one sequence.
+impl Seqs for [u8] {
+    fn get(&self, _: u32) -> Option<&[u8]> {
+        Some(self)
+    }
+}
+
+impl<const N: usize> Seqs for [u8; N] {
+    fn get(&self, _: u32) -> Option<&[u8]> {
+        Some(self)
+    }
+}
+
+impl Seqs for Vec<u8> {
+    fn get(&self, _: u32) -> Option<&[u8]> {
+        Some(self)
+    }
+}
+
+/// One CDS line: 1-based, inclusive coordinates, phase (column 8), strand, its
+/// `exon_number` attribute if it has one, and its sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Segment {
     pub start: usize,
@@ -44,6 +69,13 @@ pub struct Segment {
     pub strand: Strand,
     /// Position in transcription order (`exon_number`).
     pub rank: Option<u32>,
+    /// Index into [`Annotation::seqids`]; differs from the transcript's for exons on
+    /// another sequence.
+    pub seqid: u32,
+    /// On a circular sequence (`Is_circular=true` in the GFF, or
+    /// [`ParseOptions::circular`]): `end` may exceed the sequence length, up to twice
+    /// it, for a segment that crosses the origin (the GFF3 convention).
+    pub circular: bool,
 }
 
 #[allow(clippy::len_without_is_empty)] // a segment always has length >= 1
@@ -52,23 +84,66 @@ impl Segment {
         self.end - self.start + 1
     }
 
-    /// Append this segment's sequence, oriented 5'->3' on its strand, to `out`.
-    pub fn extract_into(&self, contig: &[u8], out: &mut Vec<u8>) {
-        let s = &contig[self.start - 1..self.end];
-        match self.strand {
-            Strand::Reverse => dna::revcomp_into(s, out),
-            _ => out.extend_from_slice(s),
+    /// Does the segment lie within a sequence of length `len` (wrapping past the
+    /// origin if the sequence is circular)?
+    pub fn fits(&self, len: usize) -> bool {
+        self.end <= len || (self.circular && self.end <= 2 * len && self.len() <= len)
+    }
+
+    /// The segment's bases as one or two forward ranges of 1-based positions within
+    /// `1..=len` (two when it crosses the origin). The caller checks [`Segment::fits`].
+    pub fn pieces(&self, len: usize) -> ([(usize, usize); 2], usize) {
+        if self.end <= len {
+            ([(self.start, self.end), (0, 0)], 1)
+        } else if self.start > len {
+            ([(self.start - len, self.end - len), (0, 0)], 1)
+        } else {
+            ([(self.start, len), (1, self.end - len)], 2)
         }
+    }
+
+    /// Append this segment's sequence, oriented 5'->3' on its strand, to `out`.
+    /// `contig` is the segment's sequence; the caller checks [`Segment::fits`].
+    pub fn extract_into(&self, contig: &[u8], out: &mut Vec<u8>) {
+        let (p, n) = self.pieces(contig.len());
+        if self.strand == Strand::Reverse {
+            for &(a, b) in p[..n].iter().rev() {
+                dna::revcomp_into(&contig[a - 1..b], out);
+            }
+        } else {
+            for &(a, b) in &p[..n] {
+                out.extend_from_slice(&contig[a - 1..b]);
+            }
+        }
+    }
+
+    /// Offset (5'->3') of genomic position `pos` within the segment, if it holds it.
+    /// On a circular sequence of length `len`, `pos` and `pos + len` are the same base.
+    pub fn offset_of(&self, pos: usize, len: usize) -> Option<usize> {
+        let q = if pos < self.start && self.circular {
+            pos + len
+        } else {
+            pos
+        };
+        (self.start <= q && q <= self.end).then(|| {
+            if self.strand == Strand::Reverse {
+                self.end - q
+            } else {
+                q - self.start
+            }
+        })
     }
 }
 
-/// An RNA edit in a transcript's CDS: its genomic position (1-based) and the base
-/// before and after editing, in the transcript's sense (`C` -> `T` for C-to-U).
+/// An RNA edit in a transcript's CDS: its sequence and genomic position (1-based)
+/// and the base before and after editing, in the transcript's sense (`C` -> `T`
+/// for C-to-U).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Edit {
     pub pos: usize,
     pub from: u8,
     pub to: u8,
+    pub seqid: u32,
 }
 
 /// The CDS segments sharing one parent.
@@ -77,7 +152,8 @@ pub struct Transcript {
     pub id: String,
     /// Index into [`Annotation::genes`].
     pub gene: u32,
-    /// Index into [`Annotation::seqids`].
+    /// Index into [`Annotation::seqids`]: the sequence the transcript is reported
+    /// on (for exons on several sequences, that of the first exon).
     pub seqid: u32,
     /// Strand of the segments; `Unknown` also for a trans-spliced transcript with
     /// segments on both strands.
@@ -112,6 +188,19 @@ impl Transcript {
         self.segments.iter()
     }
 
+    /// Lowest start and highest end of the segments on the transcript's own
+    /// sequence (all segments, unless it has exons on several sequences).
+    pub fn home_extent(&self) -> (usize, usize) {
+        let home = self.segments.iter().filter(|s| s.seqid == self.seqid);
+        let start = home.clone().map(|s| s.start).min().unwrap_or(0);
+        (start, home.map(|s| s.end).max().unwrap_or(0))
+    }
+
+    /// Does the transcript have exons on more than one sequence?
+    pub fn multi_sequence(&self) -> bool {
+        self.segments.iter().any(|s| s.seqid != self.seqid)
+    }
+
     /// Phase of the 5'-most segment (0 when unspecified).
     pub fn five_prime_phase(&self) -> usize {
         self.segments_5to3()
@@ -120,54 +209,56 @@ impl Transcript {
             .unwrap_or(0) as usize
     }
 
-    /// Do all segments lie within a contig of length `len`?
-    pub fn fits(&self, len: usize) -> bool {
-        self.segments.iter().all(|s| s.end <= len)
+    /// Are all segments' sequences available, and does each segment fit its
+    /// sequence (wrapping on circular ones)?
+    pub fn fits<S: Seqs + ?Sized>(&self, seqs: &S) -> bool {
+        self.segments
+            .iter()
+            .all(|s| seqs.get(s.seqid).is_some_and(|c| s.fits(c.len())))
+    }
+
+    /// Does a segment cross (or lie past) the origin of a circular sequence?
+    pub fn wraps<S: Seqs + ?Sized>(&self, seqs: &S) -> bool {
+        self.segments
+            .iter()
+            .any(|s| seqs.get(s.seqid).is_some_and(|c| s.end > c.len()))
     }
 
     /// Write the spliced CDS, 5'->3', into `out` (cleared first).
     /// The caller must check [`Transcript::fits`] first.
-    pub fn splice_into(&self, contig: &[u8], out: &mut Vec<u8>) {
+    pub fn splice_into<S: Seqs + ?Sized>(&self, seqs: &S, out: &mut Vec<u8>) {
         out.clear();
         out.reserve(self.cds_len());
         for s in self.segments_5to3() {
-            s.extract_into(contig, out);
+            s.extract_into(seqs.get(s.seqid).expect("checked by fits"), out);
         }
         if !self.edits.is_empty() {
-            self.apply_edits(out);
+            self.apply_edits(seqs, out);
         }
     }
 
     /// Write segment `k` (index into `segments`), with its edits, into `out`
     /// (cleared first).
-    pub fn segment_into(&self, k: usize, contig: &[u8], out: &mut Vec<u8>) {
+    pub fn segment_into<S: Seqs + ?Sized>(&self, k: usize, seqs: &S, out: &mut Vec<u8>) {
         out.clear();
         let s = &self.segments[k];
+        let contig = seqs.get(s.seqid).expect("checked by fits");
         s.extract_into(contig, out);
-        for e in &self.edits {
-            if s.start <= e.pos && e.pos <= s.end {
-                let i = if s.strand == Strand::Reverse {
-                    s.end - e.pos
-                } else {
-                    e.pos - s.start
-                };
+        for e in self.edits.iter().filter(|e| e.seqid == s.seqid) {
+            if let Some(i) = s.offset_of(e.pos, contig.len()) {
                 edit_base(&mut out[i], e);
             }
         }
     }
 
-    /// Offset of genomic position `pos` in the spliced CDS, if a segment holds it.
-    fn cds_offset(&self, pos: usize) -> Option<usize> {
+    /// Offset of edit `e` in the spliced CDS, if a segment holds it.
+    fn cds_offset<S: Seqs + ?Sized>(&self, e: &Edit, seqs: &S) -> Option<usize> {
         let mut acc = 0;
         for s in &self.segments {
-            if s.start <= pos && pos <= s.end {
-                return Some(
-                    acc + if s.strand == Strand::Reverse {
-                        s.end - pos
-                    } else {
-                        pos - s.start
-                    },
-                );
+            if s.seqid == e.seqid {
+                if let Some(i) = s.offset_of(e.pos, seqs.get(s.seqid)?.len()) {
+                    return Some(acc + i);
+                }
             }
             acc += s.len();
         }
@@ -175,9 +266,9 @@ impl Transcript {
     }
 
     /// Apply the edits to this transcript's spliced CDS.
-    fn apply_edits(&self, cds: &mut [u8]) {
+    fn apply_edits<S: Seqs + ?Sized>(&self, seqs: &S, cds: &mut [u8]) {
         for e in &self.edits {
-            if let Some(b) = self.cds_offset(e.pos).and_then(|i| cds.get_mut(i)) {
+            if let Some(b) = self.cds_offset(e, seqs).and_then(|i| cds.get_mut(i)) {
                 edit_base(b, e);
             }
         }
@@ -185,17 +276,21 @@ impl Transcript {
 
     /// How many edits match the genome (the transcript-sense base is
     /// `edited_from`) and how many do not; only matching edits are applied.
-    pub fn check_edits(&self, contig: &[u8]) -> (usize, usize) {
+    pub fn check_edits<S: Seqs + ?Sized>(&self, seqs: &S) -> (usize, usize) {
         let mut ok = 0;
         for e in &self.edits {
+            let Some(contig) = seqs.get(e.seqid) else {
+                continue;
+            };
+            let len = contig.len();
             let s = self
                 .segments
                 .iter()
-                .find(|s| s.start <= e.pos && e.pos <= s.end);
-            let Some(s) = s else { continue };
-            let Some(&g) = contig.get(e.pos - 1) else {
+                .find(|s| s.seqid == e.seqid && s.offset_of(e.pos, len).is_some());
+            let (Some(s), true) = (s, len > 0) else {
                 continue;
             };
+            let g = contig[(e.pos - 1) % len];
             let b = if s.strand == Strand::Reverse {
                 dna::COMPLEMENT[g as usize]
             } else {
@@ -225,6 +320,9 @@ pub struct ParseOptions {
     /// attributes (as poa writes them on `sequence_alteration` lines), attached to
     /// the transcript whose CDS `ID` (or transcript ID) is their `Parent`.
     pub edits: bool,
+    /// Treat every sequence as circular, not just those a feature marks with
+    /// `Is_circular=true`.
+    pub circular: bool,
 }
 
 /// Counters collected while parsing, for warnings.
@@ -244,6 +342,10 @@ pub struct ParseReport {
     pub mixed_strand: usize,
     /// Transcripts on one strand whose `exon_number` order is not coordinate order.
     pub reordered: usize,
+    /// Transcripts joined in `exon_number` order from exons on several sequences.
+    pub cross_sequence: usize,
+    /// Sequences marked `Is_circular=true` (that carry CDS).
+    pub circular_seqs: usize,
     /// Edit features read (with [`ParseOptions::edits`]).
     pub edits: usize,
     /// ... attached to at least one transcript.
@@ -306,6 +408,10 @@ struct Builder {
     /// CDS `ID` -> transcripts (only with edits).
     cds_ids: HashMap<Vec<u8>, Vec<u32>>,
     edits: Vec<RawEdit>,
+    /// Sequences marked `Is_circular=true`.
+    circular: std::collections::HashSet<Vec<u8>>,
+    /// Sequence lengths from `##sequence-region` lines and `region` features.
+    lengths: HashMap<Vec<u8>, usize>,
 }
 
 /// An edit line before it is attached to transcripts.
@@ -401,6 +507,81 @@ impl Builder {
         }
     }
 
+    /// Join the per-sequence parts of a parent (see [`Builder::add`]) into one
+    /// transcript when every CDS line across them has a distinct `exon_number`: a
+    /// trans-spliced gene with exons on several sequences (multipartite plant
+    /// mitogenomes). It is reported on the sequence of its first exon.
+    fn merge_across_sequences(&mut self) {
+        let mut parts: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, t) in self.ann.transcripts.iter().enumerate() {
+            parts.entry(t.id.as_str()).or_default().push(i);
+        }
+        let mut groups: Vec<Vec<usize>> = parts.into_values().filter(|v| v.len() > 1).collect();
+        if groups.is_empty() {
+            return;
+        }
+        groups.sort_unstable();
+        let mut dead = vec![false; self.ann.transcripts.len()];
+        for g in groups {
+            let all: Vec<Segment> = g
+                .iter()
+                .flat_map(|&i| self.ann.transcripts[i].segments.iter().copied())
+                .collect();
+            if !ranked(&all) {
+                continue;
+            }
+            let first = all.iter().min_by_key(|s| s.rank).expect("non-empty").seqid;
+            let home = *g
+                .iter()
+                .find(|&&i| self.ann.transcripts[i].seqid == first)
+                .expect("a part on each sequence");
+            for &i in &g {
+                if i != home {
+                    dead[i] = true;
+                    if self.gtf_gene[home].is_none() {
+                        self.gtf_gene[home] = self.gtf_gene[i].take();
+                    }
+                }
+            }
+            self.ann.transcripts[home].segments = all;
+            self.ann.report.cross_sequence += 1;
+            self.ann.report.split_ids -= g.len() - 1;
+        }
+        // drop the merged-away parts and renumber
+        let mut new_index = vec![u32::MAX; dead.len()];
+        let mut k = 0u32;
+        for (i, d) in dead.iter().enumerate() {
+            if !d {
+                new_index[i] = k;
+                k += 1;
+            }
+        }
+        let mut i = 0;
+        self.ann.transcripts.retain(|_| {
+            i += 1;
+            !dead[i - 1]
+        });
+        let mut i = 0;
+        self.gtf_gene.retain(|_| {
+            i += 1;
+            !dead[i - 1]
+        });
+        for list in &mut self.ann.by_seqid {
+            list.retain(|&t| !dead[t as usize]);
+            for t in list.iter_mut() {
+                *t = new_index[*t as usize];
+            }
+        }
+        // a CDS ID of a merged-away part names the merged transcript, which edits
+        // find again by transcript ID
+        for v in self.cds_ids.values_mut() {
+            v.retain(|&t| !dead[t as usize]);
+            for t in v.iter_mut() {
+                *t = new_index[*t as usize];
+            }
+        }
+    }
+
     /// Put each transcript's segments in transcription order: by `exon_number` when
     /// every segment has a distinct one (which may mix strands: trans-splicing),
     /// else by coordinate. A transcript on both strands without exon numbers is
@@ -417,7 +598,10 @@ impl Builder {
                 let mut coord = t.segments.clone();
                 coordinate_order(&mut coord);
                 t.segments.sort_by_key(|s| s.rank);
-                if single {
+                let one_seq = t.segments.iter().all(|s| s.seqid == t.seqid);
+                if single && !one_seq {
+                    t.strand = first;
+                } else if single {
                     t.strand = first;
                     self.ann.report.reordered += (coord != t.segments) as usize;
                 } else {
@@ -570,7 +754,12 @@ impl Builder {
                     pos: a,
                     strand,
                     parent: p.to_vec(),
-                    edit: Edit { pos: a, from, to },
+                    edit: Edit {
+                        pos: a,
+                        from,
+                        to,
+                        seqid: u32::MAX,
+                    },
                 });
             }
             _ => self.ann.report.edits_bad += 1,
@@ -604,13 +793,24 @@ impl Builder {
             for name in names {
                 for &t in by_id.get(name).into_iter().flatten() {
                     let tr = &self.ann.transcripts[t as usize];
-                    let inside = tr.seqid == sidx
-                        && tr
-                            .segments
-                            .iter()
-                            .any(|s| s.strand == e.strand && s.start <= e.pos && e.pos <= s.end);
-                    if inside {
-                        targets.push((t, e.edit));
+                    let len = self.lengths.get(&e.seqid).copied().unwrap_or(0);
+                    // an edit on a circular sequence may be written past the origin
+                    // (pos + len) or not; store it in its segment's coordinates
+                    let at = tr.segments.iter().find_map(|s| {
+                        let ok = s.seqid == sidx && s.strand == e.strand;
+                        [e.pos, e.pos + len]
+                            .into_iter()
+                            .find(|&q| ok && s.start <= q && q <= s.end)
+                    });
+                    if let Some(pos) = at {
+                        targets.push((
+                            t,
+                            Edit {
+                                pos,
+                                seqid: sidx,
+                                ..e.edit
+                            },
+                        ));
                     }
                 }
             }
@@ -746,6 +946,8 @@ pub fn parse_with<R: BufRead>(mut r: R, opts: ParseOptions) -> Result<Annotation
         gtf_gene: Vec::new(),
         cds_ids: HashMap::new(),
         edits: Vec::new(),
+        circular: Default::default(),
+        lengths: HashMap::new(),
     };
     let mut line = Vec::with_capacity(4096);
     let mut lineno = 0usize;
@@ -769,6 +971,15 @@ pub fn parse_with<R: BufRead>(mut r: R, opts: ParseOptions) -> Result<Annotation
             if l.starts_with(b"##FASTA") {
                 break;
             }
+            if let Some(rest) = l.strip_prefix(b"##sequence-region") {
+                let f: Vec<&[u8]> = rest
+                    .split(|c| c.is_ascii_whitespace())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                if let (Some(name), Some(end)) = (f.first(), f.get(2).and_then(|e| parse_pos(e))) {
+                    b.lengths.entry(name.to_vec()).or_insert(end);
+                }
+            }
             continue;
         }
         let mut cols = l.splitn(9, |&c| c == b'\t');
@@ -781,6 +992,12 @@ pub fn parse_with<R: BufRead>(mut r: R, opts: ParseOptions) -> Result<Annotation
                     let (start, end) = (cols.next(), cols.next());
                     let (_score, strand, _phase) = (cols.next(), cols.next(), cols.next());
                     if let Some(attrs) = cols.next() {
+                        if attrs.windows(16).any(|w| w == b"Is_circular=true") {
+                            b.circular.insert(seqid.to_vec());
+                            if let Some(e) = end.and_then(parse_pos) {
+                                b.lengths.entry(seqid.to_vec()).or_insert(e);
+                            }
+                        }
                         b.add_parent_link(ftype, attrs);
                         if opts.edits && attrs.windows(10).any(|w| w == b"edited_to=") {
                             b.add_edit(
@@ -850,6 +1067,8 @@ pub fn parse_with<R: BufRead>(mut r: R, opts: ParseOptions) -> Result<Annotation
             phase,
             strand,
             rank: a.rank,
+            seqid: sidx,
+            circular: false,
         };
         match a.key {
             Key::Parents(ps) => {
@@ -875,7 +1094,20 @@ pub fn parse_with<R: BufRead>(mut r: R, opts: ParseOptions) -> Result<Annotation
     }
     b.ann.report.lines = lineno;
 
+    b.merge_across_sequences();
     b.order_segments();
+    let circ: Vec<bool> = b
+        .ann
+        .seqids
+        .iter()
+        .map(|n| opts.circular || b.circular.contains(n.as_bytes()))
+        .collect();
+    b.ann.report.circular_seqs = circ.iter().filter(|&&c| c).count();
+    for t in &mut b.ann.transcripts {
+        for s in &mut t.segments {
+            s.circular = circ[s.seqid as usize];
+        }
+    }
     if opts.edits {
         b.attach_edits();
     }
@@ -1089,7 +1321,10 @@ c\t.\tCDS\t13\t18\t.\t-\t0\tParent=t;exon_number=1
 
     #[test]
     fn rna_edits_are_applied_in_the_transcripts_sense() {
-        let edits = ParseOptions { edits: true };
+        let edits = ParseOptions {
+            edits: true,
+            ..Default::default()
+        };
         // ACG TTT CGG TAA (T F R *); C-to-U at 2 and 7 gives ATG TTT TGG TAA
         // (M F W *); the edit at 5 expects C but the genome has T
         let contig = b"ACGTTTCGGTAA";
@@ -1129,6 +1364,131 @@ c\t.\tsequence_alteration\t4\t4\t.\t+\t.\tParent=cds-r;edited_from=C;edited_to=T
         assert_eq!(out, b"ATGTTTTGGTAA");
         // the '+' edit is not on the CDS's strand
         assert_eq!((a.report.edits, a.report.edits_attached), (3, 2));
+    }
+
+    /// Sequences by index, for transcripts on several of them.
+    struct Two<'a>(&'a [u8], &'a [u8]);
+    impl Seqs for Two<'_> {
+        fn get(&self, seqid: u32) -> Option<&[u8]> {
+            [self.0, self.1].get(seqid as usize).copied()
+        }
+    }
+
+    #[test]
+    fn circular_sequences_wrap_at_the_origin() {
+        // 12 bp: GGC TAA nnn ATG; the CDS 10-18 reads ATG (10-12), GGC (1-3), TAA (4-6)
+        let contig = b"GGCTAAnnnATG";
+        let gff = b"##sequence-region c 1 12
+c\t.\tregion\t1\t12\t.\t+\t.\tID=r;Is_circular=true
+c\t.\tCDS\t10\t18\t.\t+\t0\tID=cds-t;Parent=t
+c\t.\tsequence_alteration\t3\t3\t.\t+\t.\tParent=cds-t;edited_from=C;edited_to=T
+";
+        let a = parse(&gff[..]).unwrap();
+        assert_eq!(a.report.circular_seqs, 1);
+        let t = &a.transcripts[0];
+        assert!(t.fits(contig) && t.wraps(contig));
+        let mut out = Vec::new();
+        t.splice_into(contig, &mut out);
+        assert_eq!(out, b"ATGGGCTAA");
+        // the edit is written at 3, the CDS covers it as 15
+        let e = parse_with(
+            &gff[..],
+            ParseOptions {
+                edits: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        e.transcripts[0].splice_into(contig, &mut out);
+        assert_eq!(out, b"ATGGGTTAA");
+        assert_eq!(e.transcripts[0].edits[0].pos, 15);
+        assert_eq!(e.transcripts[0].check_edits(contig), (1, 0));
+        // not circular: out of bounds, unless every sequence is declared circular
+        let plain = b"c\t.\tCDS\t10\t18\t.\t+\t0\tParent=t\n";
+        assert!(!parse(&plain[..]).unwrap().transcripts[0].fits(contig));
+        let all = parse_with(
+            &plain[..],
+            ParseOptions {
+                circular: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(all.transcripts[0].fits(contig));
+        // a segment wholly past the origin, and a minus-strand one across it
+        let past = b"c\t.\tCDS\t13\t18\t.\t+\t0\tParent=t\n";
+        let p = parse_with(
+            &past[..],
+            ParseOptions {
+                circular: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        p.transcripts[0].splice_into(contig, &mut out);
+        assert_eq!(out, b"GGCTAA");
+        let minus = b"GCCCATnnnTTA";
+        let m = b"c\t.\tCDS\t10\t18\t.\t-\t0\tParent=t\n";
+        let m = parse_with(
+            &m[..],
+            ParseOptions {
+                circular: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        m.transcripts[0].splice_into(minus, &mut out);
+        assert_eq!(out, b"ATGGGCTAA");
+        // no segment may be longer than the sequence
+        let long = b"c\t.\tCDS\t1\t13\t.\t+\t0\tParent=t\n";
+        let l = parse_with(
+            &long[..],
+            ParseOptions {
+                circular: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!l.transcripts[0].fits(contig));
+    }
+
+    #[test]
+    fn exons_on_two_sequences_are_joined_by_exon_number() {
+        // exon 1 (+) on a: ATG GCC; exon 2 (-) on b at 4-9: revcomp(TTATCC) = GGA TAA
+        let (sa, sb) = (&b"ATGGCCnnn"[..], &b"nnnTTATCCn"[..]);
+        let gff = b"b\t.\tCDS\t4\t9\t.\t-\t0\tParent=t;exon_number=2
+a\t.\tCDS\t1\t6\t.\t+\t0\tParent=t;exon_number=1
+a\t.\tCDS\t1\t3\t.\t+\t0\tParent=u
+";
+        let a = parse(&gff[..]).unwrap();
+        assert_eq!(a.seqids, ["b", "a"]);
+        assert_eq!(a.transcripts.len(), 2);
+        let t = &a.transcripts[0];
+        // reported on the sequence of exon 1
+        assert_eq!(
+            (t.id.as_str(), a.seqids[t.seqid as usize].as_str()),
+            ("t", "a")
+        );
+        assert!(t.multi_sequence());
+        assert_eq!((a.report.cross_sequence, a.report.split_ids), (1, 0));
+        assert_eq!(a.by_seqid, [vec![], vec![0, 1]]);
+        let seqs = Two(sb, sa);
+        let mut out = Vec::new();
+        t.splice_into(&seqs, &mut out);
+        assert_eq!(out, b"ATGGCCGGATAA");
+        // a missing sequence: does not fit
+        assert!(!t.fits(&Two(sb, &b""[..])) || !t.fits(&Two(&b""[..], sa)));
+        // without exon numbers: one transcript per sequence, as before
+        let plain = b"b\t.\tCDS\t4\t9\t.\t-\t0\tParent=t\na\t.\tCDS\t1\t6\t.\t+\t0\tParent=t\n";
+        let p = parse(&plain[..]).unwrap();
+        assert_eq!(
+            (
+                p.transcripts.len(),
+                p.report.split_ids,
+                p.report.cross_sequence
+            ),
+            (2, 1, 0)
+        );
     }
 
     #[test]

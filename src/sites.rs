@@ -10,7 +10,7 @@
 
 use crate::dna::{self, GeneticCode};
 use crate::gff::{Annotation, Strand, Transcript};
-use crate::run::{note_stops, process, select_longest, Codes, StopHeavy, Summary};
+use crate::run::{note_stops, process, select_longest, Batch, Codes, StopHeavy, Summary};
 use crate::stats::push_uint;
 use anyhow::{ensure, Result};
 use std::io::{BufRead, Write};
@@ -85,99 +85,129 @@ fn strand_code(s: Strand) -> u64 {
     }
 }
 
-/// For each base of `t`'s spliced CDS, 5'->3': its 0-based genomic coordinate
-/// shifted left by 2, or'd with the strand code of its segment (segments of a
-/// trans-spliced transcript can be on different strands).
-fn genomic_positions(t: &Transcript, out: &mut Vec<u64>) {
+/// For each base of `t`'s spliced CDS, 5'->3': the batch member holding its
+/// sequence (bits 48 and up), its 0-based genomic coordinate (wrapped at the origin
+/// of a circular sequence) shifted left by 2, and the strand code of its segment
+/// (segments of a trans-spliced transcript can be on different strands and
+/// sequences).
+fn genomic_positions(t: &Transcript, batch: &Batch, out: &mut Vec<u64>) {
     out.clear();
     for s in t.segments_5to3() {
-        let code = strand_code(s.strand);
-        let r = ((s.start as u64 - 1)..(s.end as u64)).map(|p| (p << 2) | code);
+        let mi = batch.member_of(s.seqid).expect("checked by fits") as u64;
+        let (pieces, n) = s.pieces(batch.members[mi as usize].seq.len());
+        let tag = (mi << 48) | strand_code(s.strand);
         if s.strand == Strand::Reverse {
-            out.extend(r.rev());
+            for &(a, b) in pieces[..n].iter().rev() {
+                out.extend(((a as u64 - 1)..(b as u64)).rev().map(|p| (p << 2) | tag));
+            }
         } else {
-            out.extend(r);
+            for &(a, b) in &pieces[..n] {
+                out.extend(((a as u64 - 1)..(b as u64)).map(|p| (p << 2) | tag));
+            }
         }
     }
 }
 
-/// The classified sites of one sequence, as sorted keys.
+/// The classified sites of the sequences of one batch, as sorted keys per member.
 #[derive(Default)]
 struct Collected {
-    keys: Vec<u64>,
-    /// Transcripts that fit the sequence (and were kept by --longest).
-    done: usize,
-    /// ... of which with internal stops.
-    stops: usize,
-    /// ... of which left out.
-    skipped: usize,
-    out_of_bounds: usize,
+    keys: Vec<Vec<u64>>,
+    /// Every member's transcripts, concatenated: keys index into this.
+    tids: Vec<u32>,
+    /// Per member: transcripts that fit (and were kept by --longest), of which with
+    /// internal stops, of which left out; out of bounds; genes; --longest overrides;
+    /// the last genetic code used.
+    done: Vec<usize>,
+    stops: Vec<usize>,
+    skipped: Vec<usize>,
+    out_of_bounds: Vec<usize>,
     genes: usize,
     overrides: usize,
-    code: Option<&'static GeneticCode>,
+    code: Vec<Option<&'static GeneticCode>>,
 }
 
-fn collect(ann: &Annotation, contig: &[u8], tids: &[u32], opts: &SiteOptions) -> Collected {
-    let mut c = Collected::default();
-    let mut cds = Vec::new();
-    let keep = if opts.longest {
-        let (keep, genes, overrides) = select_longest(ann, contig, tids, &opts.codes, &mut cds);
-        c.genes = genes;
-        c.overrides = overrides;
-        Some(keep)
-    } else {
-        None
+fn collect(ann: &Annotation, batch: &Batch, opts: &SiteOptions) -> Collected {
+    let n = batch.members.len();
+    let mut c = Collected {
+        keys: vec![Vec::new(); n],
+        done: vec![0; n],
+        stops: vec![0; n],
+        skipped: vec![0; n],
+        out_of_bounds: vec![0; n],
+        code: vec![None; n],
+        ..Default::default()
     };
+    let mut cds = Vec::new();
     let mut pos = Vec::new();
-    for (k, &ti) in tids.iter().enumerate() {
-        let t = &ann.transcripts[ti as usize];
-        if !t.fits(contig.len()) {
-            c.out_of_bounds += 1;
-            continue;
-        }
-        if keep.as_ref().is_some_and(|keep| !keep[k]) {
-            continue;
-        }
-        c.done += 1;
-        let code = opts.codes.for_transcript(t);
-        c.code = Some(code);
-        t.splice_into(contig, &mut cds);
-        genomic_positions(t, &mut pos);
-        let phase = t.five_prime_phase().min(cds.len());
-        let (codons, _) = cds[phase..].as_chunks::<3>();
-        let (sites, _) = pos[phase..].as_chunks::<3>();
-        let internal = codons[..codons.len().saturating_sub(1)]
-            .iter()
-            .any(|&[a, b, x]| dna::codon_index(a, b, x).is_some_and(|i| code.is_stop(i)));
-        if internal {
-            c.stops += 1;
-            if !opts.keep_stops {
-                c.skipped += 1;
+    for (mi, m) in batch.members.iter().enumerate() {
+        let base = c.tids.len();
+        c.tids.extend_from_slice(m.tids);
+        let keep = if opts.longest {
+            let (keep, genes, overrides) =
+                select_longest(ann, batch, m.tids, &opts.codes, &mut cds);
+            c.genes += genes;
+            c.overrides += overrides;
+            Some(keep)
+        } else {
+            None
+        };
+        for (k, &ti) in m.tids.iter().enumerate() {
+            let t = &ann.transcripts[ti as usize];
+            if !t.fits(batch) {
+                c.out_of_bounds[mi] += 1;
                 continue;
             }
-        }
-        let run = c.keys.len();
-        let local = (k as u64) << LOCAL_SHIFT;
-        for (&[a, b, x], p) in codons.iter().zip(sites) {
-            let Some(i) = dna::codon_index(a, b, x) else {
-                continue;
-            };
-            if code.is_stop(i) {
+            if keep.as_ref().is_some_and(|keep| !keep[k]) {
                 continue;
             }
-            let f = &code.fold[i];
-            for j in 0..3 {
-                let (pos, strand) = (p[j] >> 2, p[j] & 3);
-                c.keys
-                    .push((pos << POS_SHIFT) | local | (strand << STRAND_SHIFT) | f[j] as u64);
+            c.done[mi] += 1;
+            let code = opts.codes.for_transcript(t);
+            c.code[mi] = Some(code);
+            t.splice_into(batch, &mut cds);
+            genomic_positions(t, batch, &mut pos);
+            let one = !t.multi_sequence();
+            let phase = t.five_prime_phase().min(cds.len());
+            let (codons, _) = cds[phase..].as_chunks::<3>();
+            let (sites, _) = pos[phase..].as_chunks::<3>();
+            let internal = codons[..codons.len().saturating_sub(1)]
+                .iter()
+                .any(|&[a, b, x]| dna::codon_index(a, b, x).is_some_and(|i| code.is_stop(i)));
+            if internal {
+                c.stops[mi] += 1;
+                if !opts.keep_stops {
+                    c.skipped[mi] += 1;
+                    continue;
+                }
             }
-        }
-        // ascending runs per transcript make the (stable, run-adaptive) sort cheap
-        if t.strand == Strand::Reverse {
-            c.keys[run..].reverse();
+            let run = c.keys[mi].len();
+            let local = ((base + k) as u64) << LOCAL_SHIFT;
+            for (&[a, b, x], p) in codons.iter().zip(sites) {
+                let Some(i) = dna::codon_index(a, b, x) else {
+                    continue;
+                };
+                if code.is_stop(i) {
+                    continue;
+                }
+                let f = &code.fold[i];
+                for j in 0..3 {
+                    let v = p[j];
+                    let key = (((v >> 2) & ((1 << 46) - 1)) << POS_SHIFT)
+                        | local
+                        | ((v & 3) << STRAND_SHIFT)
+                        | f[j] as u64;
+                    let member = if one { mi } else { (v >> 48) as usize };
+                    c.keys[member].push(key);
+                }
+            }
+            // ascending runs per transcript make the (stable, run-adaptive) sort cheap
+            if t.strand == Strand::Reverse && !t.multi_sequence() {
+                c.keys[mi][run..].reverse();
+            }
         }
     }
-    c.keys.sort();
+    for k in &mut c.keys {
+        k.sort();
+    }
     c
 }
 
@@ -314,36 +344,35 @@ where
     let add = |a: &AtomicUsize, n: usize| {
         a.fetch_add(n, Relaxed);
     };
-    let mut s = process(
-        ann,
-        fasta,
-        opts.threads,
-        false,
-        out,
-        |seqid, contig, tids, buf| {
-            if (contig.len() as u64) >= 1 << (64 - POS_SHIFT) {
-                // coordinates would not fit the keys; nothing that large exists
-                add(&oob, tids.len());
-                return;
-            }
-            let c = collect(ann, contig, tids, opts);
-            if let Some(code) = c.code {
-                note_stops(&heavy, seqid, c.stops, c.done, code);
+    let mut s = process(ann, fasta, opts.threads, false, out, |batch, bufs| {
+        if batch
+            .members
+            .iter()
+            .any(|m| (m.seq.len() as u64) >= 1 << (64 - POS_SHIFT))
+        {
+            // coordinates would not fit the keys; nothing that large exists
+            add(&oob, batch.members.iter().map(|m| m.tids.len()).sum());
+            return;
+        }
+        let c = collect(ann, batch, opts);
+        for (mi, (m, buf)) in batch.members.iter().zip(bufs.iter_mut()).enumerate() {
+            if let Some(code) = c.code[mi] {
+                note_stops(&heavy, m.name, c.stops[mi], c.done[mi], code);
             }
             let mut counts = SiteCounts {
-                stops_skipped: c.skipped,
+                stops_skipped: c.skipped[mi],
                 ..Default::default()
             };
-            let n = write_sites(ann, seqid, tids, &c.keys, opts, &mut counts, buf);
+            let n = write_sites(ann, m.name, &c.tids, &c.keys[mi], opts, &mut counts, buf);
             total.lock().unwrap().merge(&counts);
-            add(&transcripts, c.done - c.skipped);
+            add(&transcripts, c.done[mi] - c.skipped[mi]);
             add(&lines, n);
-            add(&oob, c.out_of_bounds);
-            add(&stops, c.stops);
-            add(&genes, c.genes);
-            add(&overrides, c.overrides);
-        },
-    )?;
+            add(&oob, c.out_of_bounds[mi]);
+            add(&stops, c.stops[mi]);
+        }
+        add(&genes, c.genes);
+        add(&overrides, c.overrides);
+    })?;
     let into = |a: AtomicUsize| a.into_inner();
     s.transcripts = into(transcripts);
     s.records = into(lines);
@@ -538,6 +567,51 @@ c\t.\tCDS\t1\t6\t.\t+\t0\tParent=t;exon_number=1
             ]
         );
         assert_eq!(c.classified, [7, 0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn exons_on_two_sequences_and_across_the_origin() {
+        // t: exon 1 (+) on a = ATG GCC, exon 2 (-) on b at 4-9 = GGA TAA
+        let fa = b">a\nATGGCCnnn\n>x\nACGTACGTA\n>b\nnnnTTATCCn\n";
+        let gff = b"b\t.\tCDS\t4\t9\t.\t-\t0\tParent=t;exon_number=2
+a\t.\tCDS\t1\t6\t.\t+\t0\tParent=t;exon_number=1
+";
+        let (lines, c) = run(fa, gff, |_| {});
+        let b: Vec<&String> = lines.iter().filter(|l| l.starts_with("b\t")).collect();
+        // GGA on '-' at b:9, 8, 7 (0-based 8, 7, 6): classes 0, 0, 4
+        assert_eq!(
+            b,
+            ["b\t6\t7\tt\t4\t-", "b\t7\t8\tt\t0\t-", "b\t8\t9\tt\t0\t-"]
+        );
+        assert_eq!(lines.iter().filter(|l| l.starts_with("a\t")).count(), 6);
+        assert_eq!(c.classified, [7, 0, 0, 0, 2]);
+        // sequences stay in FASTA order: a, then b
+        assert!(lines[0].starts_with("a\t") && lines[8].starts_with("b\t"));
+
+        // circular: ATG at 10-12, GGC at 13-15 = 1-3, TAA at 16-18 = 4-6
+        let fa = b">c\nGGCTAAnnnATG\n";
+        let gff = b"c\t.\tregion\t1\t12\t.\t+\t.\tIs_circular=true
+c\t.\tCDS\t10\t18\t.\t+\t0\tParent=t
+";
+        let (lines, _) = run(fa, gff, |_| {});
+        let got: Vec<(&str, &str)> = lines
+            .iter()
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                (f[1], f[4])
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("0", "0"),
+                ("1", "0"),
+                ("2", "4"),
+                ("9", "0"),
+                ("10", "0"),
+                ("11", "0")
+            ]
+        );
     }
 
     #[test]

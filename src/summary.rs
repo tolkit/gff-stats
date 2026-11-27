@@ -8,7 +8,7 @@
 
 use crate::dna;
 use crate::gff::{Annotation, Strand, Transcript};
-use crate::run::{process, select_longest, Codes, Summary};
+use crate::run::{process, select_longest, Batch, Codes, Summary};
 use crate::stats::{push_ratio, push_uint, Composition, Degeneracy};
 use anyhow::{bail, Result};
 use std::io::{BufRead, Write};
@@ -75,83 +75,119 @@ fn tab_uint(buf: &mut Vec<u8>, v: u64) {
     push_uint(buf, v);
 }
 
-/// The window index of each base of `t`'s spliced CDS (5'->3'), filled run by run
-/// so there is no division per base.
-fn window_of_bases(t: &Transcript, window: usize, out: &mut Vec<u32>) {
+/// The bin of each base of `t`'s spliced CDS (5'->3'): `offsets[m]` plus the
+/// window index on the base's sequence, held by batch member `m`. Bases past the
+/// origin of a circular sequence fall in the window of their wrapped position.
+/// Filled run by run, so there is no division per base.
+fn bins_of_bases(
+    t: &Transcript,
+    batch: &Batch,
+    windows: &[usize],
+    offsets: &[usize],
+    out: &mut Vec<u32>,
+) {
     out.clear();
     for s in t.segments_5to3() {
-        if s.strand == Strand::Reverse {
-            let mut p = s.end;
-            while p >= s.start {
-                let b = (p - 1) / window;
-                let n = p - (b * window + 1).max(s.start) + 1;
-                out.extend(std::iter::repeat_n(b as u32, n));
-                p -= n;
-            }
-        } else {
-            let mut p = s.start;
-            while p <= s.end {
-                let b = (p - 1) / window;
-                let n = ((b + 1) * window).min(s.end) - p + 1;
-                out.extend(std::iter::repeat_n(b as u32, n));
-                p += n;
+        let mi = batch.member_of(s.seqid).expect("checked by fits");
+        let (len, window, off) = (batch.members[mi].seq.len(), windows[mi], offsets[mi]);
+        let (pieces, n) = s.pieces(len);
+        let rev = s.strand == Strand::Reverse;
+        for k in 0..n {
+            let (a, b) = pieces[if rev { n - 1 - k } else { k }];
+            if s.strand == Strand::Reverse {
+                let mut p = b;
+                while p >= a {
+                    let w = (p - 1) / window;
+                    let k = p - (w * window + 1).max(a) + 1;
+                    out.extend(std::iter::repeat_n((off + w) as u32, k));
+                    p -= k;
+                }
+            } else {
+                let mut p = a;
+                while p <= b {
+                    let w = (p - 1) / window;
+                    let k = ((w + 1) * window).min(b) - p + 1;
+                    out.extend(std::iter::repeat_n((off + w) as u32, k));
+                    p += k;
+                }
             }
         }
     }
 }
 
-/// Count the bins of one sequence.
+/// Count the bins of every sequence in `batch`: per member, its bins and window
+/// size; and the number of genes.
 fn count_bins(
     ann: &Annotation,
-    contig: &[u8],
-    tids: &[u32],
-    window: usize,
+    batch: &Batch,
+    window: Option<usize>,
     deg: Degeneracy,
     codes: &Codes,
-) -> (Vec<Bin>, usize) {
-    let len = contig.len();
-    let mut bins = vec![Bin::default(); len.div_ceil(window)];
-    for (b, chunk) in contig.chunks(window).enumerate() {
-        bins[b].genome = Composition::of(chunk);
+) -> (Vec<Vec<Bin>>, Vec<usize>, usize) {
+    let windows: Vec<usize> = batch
+        .members
+        .iter()
+        .map(|m| window.unwrap_or(m.seq.len()).min(m.seq.len()).max(1))
+        .collect();
+    let mut bins: Vec<Bin> = Vec::new();
+    let mut offsets = Vec::with_capacity(windows.len());
+    for (m, &w) in batch.members.iter().zip(&windows) {
+        offsets.push(bins.len());
+        for chunk in m.seq.chunks(w) {
+            bins.push(Bin {
+                genome: Composition::of(chunk),
+                ..Default::default()
+            });
+        }
     }
 
     let mut cds = Vec::new();
     let mut win = Vec::new();
-    let (keep, genes, _) = select_longest(ann, contig, tids, codes, &mut cds);
-    for (k, &ti) in tids.iter().enumerate() {
-        if !keep[k] {
-            continue;
-        }
-        let t = &ann.transcripts[ti as usize];
-        let set = deg.codons(codes.for_transcript(t));
-        t.splice_into(contig, &mut cds);
-        window_of_bases(t, window, &mut win);
-        debug_assert_eq!(win.len(), cds.len());
-
-        let mut last = u32::MAX;
-        for (&b, &w) in cds.iter().zip(&win) {
-            bins[w as usize].cds.add(b);
-            // windows are monotonic along a CDS, so each is entered once per gene
-            if w != last {
-                bins[w as usize].genes += 1;
-                last = w;
+    let mut genes = 0;
+    for m in &batch.members {
+        let (keep, g, _) = select_longest(ann, batch, m.tids, codes, &mut cds);
+        genes += g;
+        for (k, &ti) in m.tids.iter().enumerate() {
+            if !keep[k] {
+                continue;
             }
-        }
-        let start = t.five_prime_phase().min(cds.len());
-        let (codons, _) = cds[start..].as_chunks::<3>();
-        let (wins, _) = win[start..].as_chunks::<3>();
-        for (&[a, b, c], &[wa, wb, wc]) in codons.iter().zip(wins) {
-            bins[wa as usize].pos[0].add(a);
-            bins[wb as usize].pos[1].add(b);
-            bins[wc as usize].pos[2].add(c);
-            if let Some(i) = dna::codon_index(a, b, c) {
-                if set[i] {
-                    bins[wc as usize].deg.add(c);
+            let t = &ann.transcripts[ti as usize];
+            let set = deg.codons(codes.for_transcript(t));
+            t.splice_into(batch, &mut cds);
+            bins_of_bases(t, batch, &windows, &offsets, &mut win);
+            debug_assert_eq!(win.len(), cds.len());
+
+            let mut last = u32::MAX;
+            for (&b, &w) in cds.iter().zip(&win) {
+                bins[w as usize].cds.add(b);
+                // a gene enters each window it touches once (on a circular
+                // sequence it may wrap into the first window)
+                if w != last {
+                    bins[w as usize].genes += 1;
+                    last = w;
+                }
+            }
+            let start = t.five_prime_phase().min(cds.len());
+            let (codons, _) = cds[start..].as_chunks::<3>();
+            let (wins, _) = win[start..].as_chunks::<3>();
+            for (&[a, b, c], &[wa, wb, wc]) in codons.iter().zip(wins) {
+                bins[wa as usize].pos[0].add(a);
+                bins[wb as usize].pos[1].add(b);
+                bins[wc as usize].pos[2].add(c);
+                if let Some(i) = dna::codon_index(a, b, c) {
+                    if set[i] {
+                        bins[wc as usize].deg.add(c);
+                    }
                 }
             }
         }
     }
-    (bins, genes)
+    let mut per = Vec::with_capacity(offsets.len());
+    for i in (0..offsets.len()).rev() {
+        per.push(bins.split_off(offsets[i]));
+    }
+    per.reverse();
+    (per, windows, genes)
 }
 
 /// Write one row per sequence (or per window) summarising CDS composition.
@@ -172,27 +208,22 @@ where
     let rows = AtomicUsize::new(0);
     let genes = AtomicUsize::new(0);
     let out_of_bounds = AtomicUsize::new(0);
-    let mut s = process(
-        ann,
-        fasta,
-        opts.threads,
-        true,
-        out,
-        |seqid, contig, tids, buf| {
-            let len = contig.len();
+    let mut s = process(ann, fasta, opts.threads, true, out, |batch, bufs| {
+        let (bins, windows, g) = count_bins(ann, batch, opts.window, opts.degeneracy, &opts.codes);
+        genes.fetch_add(g, Relaxed);
+        for (mi, (m, buf)) in batch.members.iter().zip(bufs.iter_mut()).enumerate() {
+            let (seqid, len, window) = (m.name, m.seq.len(), windows[mi]);
             if len == 0 {
-                return;
+                continue;
             }
-            let oob = tids
+            let oob = m
+                .tids
                 .iter()
-                .filter(|&&t| !ann.transcripts[t as usize].fits(len))
+                .filter(|&&t| !ann.transcripts[t as usize].fits(batch))
                 .count();
             out_of_bounds.fetch_add(oob, Relaxed);
-            let window = opts.window.unwrap_or(len).min(len);
-            let (bins, g) = count_bins(ann, contig, tids, window, opts.degeneracy, &opts.codes);
-            genes.fetch_add(g, Relaxed);
-            rows.fetch_add(bins.len(), Relaxed);
-            for (b, bin) in bins.iter().enumerate() {
+            rows.fetch_add(bins[mi].len(), Relaxed);
+            for (b, bin) in bins[mi].iter().enumerate() {
                 let start = b * window + 1;
                 let end = ((b + 1) * window).min(len);
                 buf.extend_from_slice(seqid.as_bytes());
@@ -214,8 +245,8 @@ where
                 tab_ratio(buf, bin.pos[2].at_skew());
                 buf.push(b'\n');
             }
-        },
-    )?;
+        }
+    })?;
     s.records = rows.into_inner();
     s.genes = genes.into_inner();
     s.transcripts = s.genes;
@@ -299,6 +330,50 @@ c1\t.\tCDS\t1\t6\t.\t+\t0\tParent=t1b
                                           // windows sum to the per-sequence counts
         let total: u64 = c1.iter().map(|r| r[8].parse::<u64>().unwrap()).sum();
         assert_eq!(total, 9);
+    }
+
+    fn rows(fa: &[u8], gff: &[u8], window: Option<usize>) -> Vec<Vec<String>> {
+        let ann = gff::parse(gff).unwrap();
+        let mut out = Vec::new();
+        let opts = SummaryOptions {
+            window,
+            degeneracy: Degeneracy::Fourfold,
+            codes: Codes::standard(&ann),
+            threads: 2,
+        };
+        summary(&ann, fa, &opts, &mut out).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').map(String::from).collect())
+            .collect()
+    }
+
+    #[test]
+    fn bases_count_on_their_own_sequence_and_wrap_at_the_origin() {
+        // t: exon 1 on a (6 bp), exon 2 on b (6 bp)
+        let fa = b">a\nATGGCCnnn\n>b\nnnnTTATCCn\n";
+        let gff = b"b\t.\tCDS\t4\t9\t.\t-\t0\tParent=t;exon_number=2
+a\t.\tCDS\t1\t6\t.\t+\t0\tParent=t;exon_number=1
+";
+        let r = rows(fa, gff, None);
+        let got: Vec<(&str, &str, &str)> = r
+            .iter()
+            .map(|x| (x[0].as_str(), x[7].as_str(), x[8].as_str()))
+            .collect();
+        assert_eq!(got, [("a", "1", "6"), ("b", "1", "6")]);
+        // circular, windows of 6: GGC TAA (1-6) in the first, ATG (10-12) in the second
+        let fa = b">c\nGGCTAAnnnATG\n";
+        let gff = b"c\t.\tregion\t1\t12\t.\t+\t.\tIs_circular=true
+c\t.\tCDS\t10\t18\t.\t+\t0\tParent=t
+";
+        let r = rows(fa, gff, Some(6));
+        let got: Vec<(&str, &str, &str)> = r
+            .iter()
+            .map(|x| (x[1].as_str(), x[7].as_str(), x[8].as_str()))
+            .collect();
+        assert_eq!(got, [("1", "1", "6"), ("7", "1", "3")]);
     }
 
     #[test]

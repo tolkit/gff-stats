@@ -7,7 +7,7 @@
 
 use crate::dna::{self, GeneticCode};
 use crate::fasta;
-use crate::gff::{Annotation, Strand, Transcript};
+use crate::gff::{Annotation, Seqs, Strand, Transcript};
 use crate::stats::{push_ratio, push_uint, CdsStats, Composition, Degeneracy};
 use crate::usage;
 use anyhow::Result;
@@ -46,6 +46,8 @@ pub struct Summary {
     /// the genome base is not `edited_from`.
     pub edits_applied: usize,
     pub edit_mismatches: usize,
+    /// Transcripts with a CDS crossing the origin of a circular sequence.
+    pub wrapped: usize,
 }
 
 /// Sequences flagged by [`note_stops`].
@@ -78,9 +80,88 @@ struct Ordered<'w, W> {
     err: Option<anyhow::Error>,
 }
 
-/// Stream `fasta`; for each record that carries transcripts (or every record, with
-/// `all_records`), call `work` with the sequence name, the sequence and its
-/// transcript indices, and write what it appends to the buffer, in FASTA order.
+/// One FASTA record handed to a command, with the transcripts reported on it.
+pub(crate) struct Member<'a> {
+    pub name: &'a str,
+    /// Index into [`Annotation::seqids`]; `None` for a record without CDS.
+    pub seqid: Option<u32>,
+    pub seq: &'a [u8],
+    pub tids: &'a [u32],
+}
+
+/// The records a command processes together: usually one; several when
+/// transcripts have exons on more than one of them. Serves their sequences to
+/// [`Transcript`] methods.
+pub(crate) struct Batch<'a> {
+    pub members: Vec<Member<'a>>,
+}
+
+impl Seqs for Batch<'_> {
+    fn get(&self, seqid: u32) -> Option<&[u8]> {
+        self.members
+            .iter()
+            .find(|m| m.seqid == Some(seqid))
+            .map(|m| m.seq)
+    }
+}
+
+impl Batch<'_> {
+    /// Which member holds sequence `seqid`.
+    pub fn member_of(&self, seqid: u32) -> Option<usize> {
+        self.members.iter().position(|m| m.seqid == Some(seqid))
+    }
+}
+
+/// Sequences linked by transcripts with exons on several of them: a group index
+/// per sequence (`usize::MAX` for unlinked ones) and the size of each group.
+fn sequence_groups(ann: &Annotation) -> (Vec<usize>, Vec<usize>) {
+    let n = ann.seqids.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for t in &ann.transcripts {
+        for s in &t.segments {
+            let (a, b) = (
+                root(&mut parent, t.seqid as usize),
+                root(&mut parent, s.seqid as usize),
+            );
+            if a != b {
+                parent[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    let mut size = vec![0usize; n];
+    for i in 0..n {
+        let r = root(&mut parent, i);
+        size[r] += 1;
+    }
+    let mut sizes = Vec::new();
+    let mut id_of_root: HashMap<usize, usize> = HashMap::new();
+    let group = (0..n)
+        .map(|i| {
+            let r = root(&mut parent, i);
+            if size[r] < 2 {
+                return usize::MAX;
+            }
+            *id_of_root.entry(r).or_insert_with(|| {
+                sizes.push(size[r]);
+                sizes.len() - 1
+            })
+        })
+        .collect();
+    (group, sizes)
+}
+
+/// Stream `fasta` and call `work` on each record that carries transcripts (or on
+/// every record, with `all_records`), with one output buffer per record of the
+/// batch; buffers are written in FASTA order. Records linked by transcripts with
+/// exons on several sequences are held back until all of them have arrived and
+/// then handed over together (if one never arrives, the others go at the end).
 pub(crate) fn process<R, W, F>(
     ann: &Annotation,
     fasta: R,
@@ -92,7 +173,7 @@ pub(crate) fn process<R, W, F>(
 where
     R: BufRead + Send,
     W: Write + Send,
-    F: Fn(&str, &[u8], &[u32], &mut Vec<u8>) + Sync,
+    F: Fn(&Batch, &mut [Vec<u8>]) + Sync,
 {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads.max(1))
@@ -102,7 +183,15 @@ where
         .collect();
     let duplicates = AtomicUsize::new(0);
     let has_edits = ann.transcripts.iter().any(|t| !t.edits.is_empty());
-    let (edits_ok, edits_bad) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (edits_ok, edits_bad, wrapped) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    );
+    let (group_of, group_size) = sequence_groups(ann);
+    // group -> records seen so far: (FASTA index, sequence index, sequence)
+    type Held = Vec<(usize, u32, Vec<u8>)>;
+    let held: Mutex<HashMap<usize, Held>> = Mutex::new(HashMap::new());
     let state = Mutex::new(Ordered {
         next: 0,
         pending: BTreeMap::new(),
@@ -110,56 +199,127 @@ where
         err: None,
     });
 
+    // run `work` on records that carry transcripts; returns (FASTA index, chunk)
+    let run = |parts: &[(usize, u32, &[u8])]| -> Vec<(usize, Vec<u8>)> {
+        let batch = Batch {
+            members: parts
+                .iter()
+                .map(|&(_, s, seq)| Member {
+                    name: &ann.seqids[s as usize],
+                    seqid: Some(s),
+                    seq,
+                    tids: &ann.by_seqid[s as usize],
+                })
+                .collect(),
+        };
+        for m in &batch.members {
+            for &t in m.tids {
+                let t = &ann.transcripts[t as usize];
+                if t.fits(&batch) {
+                    if has_edits {
+                        let (ok, bad) = t.check_edits(&batch);
+                        edits_ok.fetch_add(ok, Relaxed);
+                        edits_bad.fetch_add(bad, Relaxed);
+                    }
+                    if t.wraps(&batch) {
+                        wrapped.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+        }
+        let mut bufs = vec![Vec::new(); parts.len()];
+        work(&batch, &mut bufs);
+        parts.iter().map(|p| p.0).zip(bufs).collect()
+    };
+    let emit = |chunks: Vec<(usize, Vec<u8>)>| {
+        let mut st = state.lock().unwrap();
+        for (i, c) in chunks {
+            st.pending.insert(i, c);
+        }
+        loop {
+            let n = st.next;
+            let Some(chunk) = st.pending.remove(&n) else {
+                break;
+            };
+            if st.err.is_none() {
+                if let Err(e) = st.out.write_all(&chunk) {
+                    st.err = Some(anyhow::Error::from(e).context("writing output"));
+                }
+            }
+            st.next += 1;
+        }
+    };
+
     pool.install(|| {
         fasta::Reader::new(fasta)
             .enumerate()
             .par_bridge()
             .for_each(|(i, rec)| {
-                let mut buf = Vec::new();
-                match rec {
+                let chunks = match rec {
                     Ok(rec) => match ann.seqid_index(&rec.id) {
-                        Some(s) => {
-                            if seen[s as usize].swap(true, Relaxed) {
-                                duplicates.fetch_add(1, Relaxed);
-                            } else {
-                                let tids = &ann.by_seqid[s as usize];
-                                if has_edits {
-                                    for &t in tids {
-                                        let t = &ann.transcripts[t as usize];
-                                        if t.fits(rec.seq.len()) {
-                                            let (ok, bad) = t.check_edits(&rec.seq);
-                                            edits_ok.fetch_add(ok, Relaxed);
-                                            edits_bad.fetch_add(bad, Relaxed);
-                                        }
-                                    }
-                                }
-                                work(&ann.seqids[s as usize], &rec.seq, tids, &mut buf);
-                            }
+                        Some(s) if seen[s as usize].swap(true, Relaxed) => {
+                            duplicates.fetch_add(1, Relaxed);
+                            vec![(i, Vec::new())]
                         }
-                        None if all_records => work(&rec.id, &rec.seq, &[], &mut buf),
-                        None => {}
+                        Some(s) => match group_of[s as usize] {
+                            usize::MAX => run(&[(i, s, &rec.seq)]),
+                            g => {
+                                let ready = {
+                                    let mut h = held.lock().unwrap();
+                                    let parts = h.entry(g).or_default();
+                                    parts.push((i, s, rec.seq));
+                                    if parts.len() == group_size[g] {
+                                        h.remove(&g)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                match ready {
+                                    Some(mut parts) => {
+                                        parts.sort_unstable_by_key(|p| p.0);
+                                        let refs: Vec<(usize, u32, &[u8])> = parts
+                                            .iter()
+                                            .map(|(i, s, q)| (*i, *s, &q[..]))
+                                            .collect();
+                                        run(&refs)
+                                    }
+                                    None => Vec::new(),
+                                }
+                            }
+                        },
+                        None if all_records => {
+                            let batch = Batch {
+                                members: vec![Member {
+                                    name: &rec.id,
+                                    seqid: None,
+                                    seq: &rec.seq,
+                                    tids: &[],
+                                }],
+                            };
+                            let mut bufs = vec![Vec::new()];
+                            work(&batch, &mut bufs);
+                            vec![(i, bufs.pop().unwrap_or_default())]
+                        }
+                        None => vec![(i, Vec::new())],
                     },
                     Err(e) => {
                         let mut st = state.lock().unwrap();
                         st.err.get_or_insert(e.context("reading FASTA"));
+                        vec![(i, Vec::new())]
                     }
-                }
-                let mut st = state.lock().unwrap();
-                st.pending.insert(i, buf);
-                loop {
-                    let n = st.next;
-                    let Some(chunk) = st.pending.remove(&n) else {
-                        break;
-                    };
-                    if st.err.is_none() {
-                        if let Err(e) = st.out.write_all(&chunk) {
-                            st.err = Some(anyhow::Error::from(e).context("writing output"));
-                        }
-                    }
-                    st.next += 1;
-                }
+                };
+                emit(chunks);
             })
     });
+    // groups with a sequence missing from the FASTA: process what arrived
+    let mut rest: Vec<Held> = held.into_inner().unwrap().into_values().collect();
+    rest.sort_unstable_by_key(|parts| parts.iter().map(|p| p.0).min());
+    for mut parts in rest {
+        parts.sort_unstable_by_key(|p| p.0);
+        let refs: Vec<(usize, u32, &[u8])> =
+            parts.iter().map(|(i, s, q)| (*i, *s, &q[..])).collect();
+        emit(run(&refs));
+    }
 
     let st = state.into_inner().unwrap();
     if let Some(e) = st.err {
@@ -178,6 +338,7 @@ where
         duplicate_records: duplicates.into_inner(),
         edits_applied: edits_ok.into_inner(),
         edit_mismatches: edits_bad.into_inner(),
+        wrapped: wrapped.into_inner(),
         ..Default::default()
     })
 }
@@ -289,9 +450,9 @@ impl Codes {
 ///
 /// Returns a keep flag per entry of `tids`, the number of genes, and the number of
 /// genes where a shorter intact isoform was preferred to a longer broken one.
-pub fn select_longest(
+pub fn select_longest<S: Seqs + ?Sized>(
     ann: &Annotation,
-    contig: &[u8],
+    seqs: &S,
     tids: &[u32],
     codes: &Codes,
     cds: &mut Vec<u8>,
@@ -300,10 +461,10 @@ pub fn select_longest(
     let mut best: HashMap<u32, (usize, (bool, usize), usize)> = HashMap::new();
     for (k, &ti) in tids.iter().enumerate() {
         let t = &ann.transcripts[ti as usize];
-        if !t.fits(contig.len()) {
+        if !t.fits(seqs) {
             continue;
         }
-        t.splice_into(contig, cds);
+        t.splice_into(seqs, cds);
         let s = CdsStats::compute(cds, t.five_prime_phase());
         let key = (s.is_intact(codes.for_transcript(t)), t.cds_len());
         best.entry(t.gene)
@@ -454,20 +615,16 @@ where
 {
     out.write_all(stat_header(opts.degeneracy).as_bytes())?;
     let tally = Tally::default();
-    let summary = process(
-        ann,
-        fasta,
-        opts.threads,
-        false,
-        out,
-        |seqid, contig, tids, buf| {
+    let summary = process(ann, fasta, opts.threads, false, out, |batch, bufs| {
+        for (m, buf) in batch.members.iter().zip(bufs.iter_mut()) {
+            let (seqid, tids) = (m.name, m.tids);
             let mut cds = Vec::new();
-            let (keep, genes, overrides) = select_longest(ann, contig, tids, &opts.codes, &mut cds);
+            let (keep, genes, overrides) = select_longest(ann, batch, tids, &opts.codes, &mut cds);
             let (mut done, mut rows, mut oob, mut nm3, mut stops) = (0, 0, 0, 0, 0);
             let mut last_code = None;
             for (k, &ti) in tids.iter().enumerate() {
                 let t = &ann.transcripts[ti as usize];
-                if !t.fits(contig.len()) {
+                if !t.fits(batch) {
                     oob += 1;
                     continue;
                 }
@@ -482,14 +639,14 @@ where
                     t,
                     gene: &ann.genes[t.gene as usize],
                     code,
-                    start: t.start(),
-                    end: t.end(),
+                    start: t.home_extent().0,
+                    end: t.home_extent().1,
                     strand: t.strand,
                     n_cds: t.segments.len(),
                     longest: keep[k],
                 };
                 if opts.spliced {
-                    t.splice_into(contig, &mut cds);
+                    t.splice_into(batch, &mut cds);
                     let s = CdsStats::compute(&cds, t.five_prime_phase());
                     nm3 += (s.trailing != 0) as usize;
                     stops += (s.internal_stops(code) > 0) as usize;
@@ -499,9 +656,10 @@ where
                     let mut any_stop = false;
                     row.n_cds = 1;
                     for (k, seg) in t.segments.iter().enumerate() {
-                        t.segment_into(k, contig, &mut cds);
+                        t.segment_into(k, batch, &mut cds);
                         let s = CdsStats::compute(&cds, seg.phase.unwrap_or(0) as usize);
                         any_stop |= s.internal_stops(code) > 0;
+                        row.seqid = &ann.seqids[seg.seqid as usize];
                         row.start = seg.start;
                         row.end = seg.end;
                         row.strand = seg.strand;
@@ -521,8 +679,8 @@ where
             Tally::add(&tally.internal_stops, stops);
             Tally::add(&tally.genes, genes);
             Tally::add(&tally.longest_overrides, overrides);
-        },
-    )?;
+        }
+    })?;
     Ok(finish(summary, tally))
 }
 
@@ -538,6 +696,27 @@ pub struct SeqOptions {
     pub longest: bool,
     pub codes: Codes,
     pub threads: usize,
+}
+
+/// Header of a transcript with exons on several sequences: every exon's location,
+/// 5'->3', e.g. `>t gene=g a:1-6(+),b:4-9(-)`.
+fn multi_header(buf: &mut Vec<u8>, ann: &Annotation, t: &Transcript, gene: &str) {
+    buf.push(b'>');
+    buf.extend_from_slice(t.id.as_bytes());
+    buf.extend_from_slice(b" gene=");
+    buf.extend_from_slice(gene.as_bytes());
+    for (k, s) in t.segments.iter().enumerate() {
+        buf.push(if k == 0 { b' ' } else { b',' });
+        buf.extend_from_slice(ann.seqids[s.seqid as usize].as_bytes());
+        buf.push(b':');
+        push_uint(buf, s.start as u64);
+        buf.push(b'-');
+        push_uint(buf, s.end as u64);
+        buf.push(b'(');
+        buf.push(s.strand.symbol());
+        buf.push(b')');
+    }
+    buf.push(b'\n');
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -601,17 +780,13 @@ where
     W: Write + Send,
 {
     let tally = Tally::default();
-    let summary = process(
-        ann,
-        fasta,
-        opts.threads,
-        false,
-        out,
-        |seqid, contig, tids, buf| {
+    let summary = process(ann, fasta, opts.threads, false, out, |batch, bufs| {
+        for (m, buf) in batch.members.iter().zip(bufs.iter_mut()) {
+            let (seqid, tids) = (m.name, m.tids);
             let mut cds = Vec::new();
             let keep = if opts.longest {
                 let (keep, genes, overrides) =
-                    select_longest(ann, contig, tids, &opts.codes, &mut cds);
+                    select_longest(ann, batch, tids, &opts.codes, &mut cds);
                 Tally::add(&tally.genes, genes);
                 Tally::add(&tally.longest_overrides, overrides);
                 keep
@@ -622,7 +797,7 @@ where
             let mut last_code = None;
             for (k, &ti) in tids.iter().enumerate() {
                 let t = &ann.transcripts[ti as usize];
-                if !t.fits(contig.len()) {
+                if !t.fits(batch) {
                     oob += 1;
                     continue;
                 }
@@ -635,22 +810,26 @@ where
                 let protein = opts.protein.then_some(code);
                 let gene = &ann.genes[t.gene as usize];
                 if opts.spliced {
-                    t.splice_into(contig, &mut cds);
+                    t.splice_into(batch, &mut cds);
                     let phase = t.five_prime_phase();
                     nm3 += ((cds.len().saturating_sub(phase)) % 3 != 0) as usize;
-                    fasta_header(buf, &t.id, None, gene, seqid, t.start(), t.end(), t.strand);
+                    if t.multi_sequence() {
+                        multi_header(buf, ann, t, gene);
+                    } else {
+                        fasta_header(buf, &t.id, None, gene, seqid, t.start(), t.end(), t.strand);
+                    }
                     stops += fasta_body(buf, &cds, phase, protein) as usize;
                     recs += 1;
                 } else {
                     let mut any_stop = false;
                     for (k, seg) in t.segments.iter().enumerate() {
-                        t.segment_into(k, contig, &mut cds);
+                        t.segment_into(k, batch, &mut cds);
                         fasta_header(
                             buf,
                             &t.id,
                             Some(k + 1),
                             gene,
-                            seqid,
+                            &ann.seqids[seg.seqid as usize],
                             seg.start,
                             seg.end,
                             seg.strand,
@@ -669,8 +848,8 @@ where
             Tally::add(&tally.out_of_bounds, oob);
             Tally::add(&tally.not_mod3, nm3);
             Tally::add(&tally.internal_stops, stops);
-        },
-    )?;
+        }
+    })?;
     Ok(finish(summary, tally))
 }
 
@@ -782,6 +961,82 @@ chrI\t.\tCDS\t19\t27\t.\t+\t0\tParent=h2
         let (nt, s) = seq_out(false, false);
         assert!(nt.starts_with(">t1_cds1 gene=t1 chr1:1-6(+)\nATGGCC\n>t1_cds2 gene=t1 chr1:11-19(+)\nGGATTATAA\n>t2_cds1 gene=t2 chr1:31-36(-)\nATGCG\n>t2_cds2 gene=t2 chr1:21-26(-)\nTCGTAA\n"));
         assert_eq!(s.records, 5);
+    }
+
+    // t: exon 1 (+) on a = ATG GCC, exon 2 (-) on b at 4-9 = revcomp(TTATCC) =
+    // GGA TAA; u on x in between. b comes after x in the FASTA.
+    const MS_FA: &[u8] = b">a\nATGGCCnnn\n>x\nATGAAATAA\n>b\nnnnTTATCCn\n";
+    const MS_GFF: &[u8] = b"b\t.\tCDS\t4\t9\t.\t-\t0\tParent=t;exon_number=2
+a\t.\tCDS\t1\t6\t.\t+\t0\tParent=t;exon_number=1
+x\t.\tCDS\t1\t9\t.\t+\t0\tParent=u
+";
+
+    fn ms_seq(fa: &[u8], spliced: bool, threads: usize) -> (String, Summary) {
+        let ann = gff::parse(MS_GFF).unwrap();
+        let mut out = Vec::new();
+        let opts = SeqOptions {
+            spliced,
+            protein: false,
+            longest: false,
+            codes: Codes::standard(&ann),
+            threads,
+        };
+        let s = seq(&ann, fa, &opts, &mut out).unwrap();
+        (String::from_utf8(out).unwrap(), s)
+    }
+
+    #[test]
+    fn exons_on_two_sequences_are_joined_while_streaming() {
+        let (out, s) = ms_seq(MS_FA, true, 1);
+        assert_eq!(
+            out,
+            ">t gene=t a:1-6(+),b:4-9(-)\nATGGCCGGATAA\n>u gene=u x:1-9(+)\nATGAAATAA\n"
+        );
+        assert_eq!((s.transcripts, s.out_of_bounds), (2, 0));
+        for threads in [2, 4] {
+            assert_eq!(ms_seq(MS_FA, true, threads).0, out);
+        }
+        // per CDS line: each exon on its own sequence
+        let (per, _) = ms_seq(MS_FA, false, 3);
+        assert!(
+            per.starts_with(">t_cds1 gene=t a:1-6(+)\nATGGCC\n>t_cds2 gene=t b:4-9(-)\nGGATAA\n")
+        );
+        // stat: reported on a, with a's extent and both exons
+        let (rows, _) = stat_table(MS_GFF, MS_FA, true, false);
+        assert_eq!(&rows[1][..4], ["a", "t", "1", "6"]);
+        assert_eq!(
+            (
+                rows[1][17].as_str(),
+                rows[1][18].as_str(),
+                rows[1][23].as_str()
+            ),
+            ("2", "12", "0")
+        );
+        // b missing from the FASTA: t cannot be assembled, u still is
+        let (out, s) = ms_seq(b">a\nATGGCCnnn\n>x\nATGAAATAA\n", true, 2);
+        assert_eq!(out, ">u gene=u x:1-9(+)\nATGAAATAA\n");
+        assert_eq!((s.transcripts, s.out_of_bounds), (1, 1));
+    }
+
+    #[test]
+    fn circular_sequences_are_read_across_the_origin() {
+        let fa = b">c\nGGCTAAnnnATG\n";
+        let gff = b"c\t.\tregion\t1\t12\t.\t+\t.\tIs_circular=true\nc\t.\tCDS\t10\t18\t.\t+\t0\tParent=t\n";
+        let ann = gff::parse(&gff[..]).unwrap();
+        let mut out = Vec::new();
+        let opts = SeqOptions {
+            spliced: true,
+            protein: true,
+            longest: false,
+            codes: Codes::standard(&ann),
+            threads: 1,
+        };
+        let s = seq(&ann, &fa[..], &opts, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            ">t gene=t c:10-18(+)\nMG\n"
+        );
+        assert_eq!((s.transcripts, s.wrapped, s.out_of_bounds), (1, 1, 0));
     }
 
     #[test]

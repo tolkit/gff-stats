@@ -135,6 +135,11 @@ struct Common {
     /// transcript's sense), whose Parent is a CDS ID or transcript ID.
     #[arg(long)]
     edits: bool,
+    /// Treat every sequence as circular, so a CDS may cross the origin (end up to
+    /// twice the sequence length). Sequences a GFF feature marks Is_circular=true
+    /// are circular anyway.
+    #[arg(long)]
+    circular: bool,
 }
 
 fn parse_seq_table(s: &str) -> std::result::Result<(String, u8), String> {
@@ -217,8 +222,14 @@ impl From<Deg> for Degeneracy {
 
 fn load(c: &Common) -> Result<gff::Annotation> {
     let t = Instant::now();
-    let ann = gff::parse_with(io::open(&c.gff)?, gff::ParseOptions { edits: c.edits })
-        .with_context(|| format!("parsing {}", c.gff.display()))?;
+    let ann = gff::parse_with(
+        io::open(&c.gff)?,
+        gff::ParseOptions {
+            edits: c.edits,
+            circular: c.circular,
+        },
+    )
+    .with_context(|| format!("parsing {}", c.gff.display()))?;
     if !c.quiet {
         let r = &ann.report;
         eprintln!(
@@ -244,7 +255,7 @@ fn load(c: &Common) -> Result<gff::Annotation> {
             );
         }
         if r.split_ids > 0 {
-            eprintln!("[-]\t{} parent IDs occur on more than one sequence, or on both strands without exon_number attributes; kept as separate transcripts", r.split_ids);
+            eprintln!("[-]\t{} parent IDs occur on more than one sequence or on both strands without a distinct exon_number on every CDS line; kept as separate transcripts", r.split_ids);
         }
         if c.edits {
             eprintln!(
@@ -257,6 +268,15 @@ fn load(c: &Common) -> Result<gff::Annotation> {
                     String::new()
                 }
             );
+        }
+        if r.cross_sequence > 0 {
+            eprintln!(
+                "[+]\t{} transcripts with exons on more than one sequence joined in exon_number order",
+                r.cross_sequence
+            );
+        }
+        if r.circular_seqs > 0 && !c.circular {
+            eprintln!("[+]\t{} sequences marked Is_circular=true", r.circular_seqs);
         }
         if r.mixed_strand > 0 {
             eprintln!(
@@ -296,9 +316,15 @@ fn report(s: &Summary, spliced: bool, longest: bool, what: &str, t: Instant) {
             s.longest_overrides, s.genes
         );
     }
+    if s.wrapped > 0 {
+        eprintln!(
+            "[+]\t{} transcripts cross the origin of a circular sequence",
+            s.wrapped
+        );
+    }
     if s.out_of_bounds > 0 {
         eprintln!(
-            "[-]\t{} transcripts skipped: a CDS extends past the end of its sequence",
+            "[-]\t{} transcripts skipped: a CDS extends past the end of its sequence (on a sequence not marked circular, or by more than its length), or lies on a sequence missing from the FASTA",
             s.out_of_bounds
         );
     }

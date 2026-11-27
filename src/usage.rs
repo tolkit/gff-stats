@@ -244,19 +244,15 @@ where
     let genes = AtomicUsize::new(0);
     let out_of_bounds = AtomicUsize::new(0);
     let rows = AtomicUsize::new(0);
-    let mut s = process(
-        ann,
-        fasta,
-        opts.threads,
-        false,
-        out,
-        |seqid, contig, tids, buf| {
+    let mut s = process(ann, fasta, opts.threads, false, out, |batch, bufs| {
+        for (m, buf) in batch.members.iter().zip(bufs.iter_mut()) {
+            let (seqid, tids) = (m.name, m.tids);
             let mut cds = Vec::new();
-            let (keep, g, _) = select_longest(ann, contig, tids, &opts.codes, &mut cds);
+            let (keep, g, _) = select_longest(ann, batch, tids, &opts.codes, &mut cds);
             genes.fetch_add(g, Relaxed);
             let oob = tids
                 .iter()
-                .filter(|&&t| !ann.transcripts[t as usize].fits(contig.len()))
+                .filter(|&&t| !ann.transcripts[t as usize].fits(batch))
                 .count();
             out_of_bounds.fetch_add(oob, Relaxed);
             let mut pooled = Pooled::new();
@@ -266,7 +262,7 @@ where
                 }
                 let t = &ann.transcripts[ti as usize];
                 let code = opts.codes.for_transcript(t);
-                t.splice_into(contig, &mut cds);
+                t.splice_into(batch, &mut cds);
                 let cs = CdsStats::compute(&cds, t.five_prime_phase());
                 let counts: [u64; 64] = std::array::from_fn(|c| cs.codons[c] as u64);
                 if opts.by == GroupBy::Gene {
@@ -291,8 +287,8 @@ where
                 }
                 GroupBy::Gene => {}
             }
-        },
-    )?;
+        }
+    })?;
     if opts.by == GroupBy::Genome {
         let mut buf = Vec::new();
         for (code, counts) in total.into_inner().unwrap().values() {
