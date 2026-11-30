@@ -1,0 +1,37 @@
+# Changelog
+
+## 0.3.0 (Astripomoea) - 2026-11-30
+
+A rewrite. The GFF is read once and the FASTA streamed once; per-CDS stats on a 430 Mb
+genome take about 0.6 CPU-seconds instead of 148. Spliced CDS and proteins are identical
+to `gffread -x`/`-y` on the *Vanessa cardui* Ensembl annotation. The README lists every
+output column.
+
+Fixed:
+- Spliced mode panicked on files whose exons have no `ID` (Ensembl), split transcripts
+  whose CDS IDs are unique per segment (BRAKER), dropped the last transcript, ignored
+  phase and reported start > end on the minus strand.
+- Per-CDS mode read minus-strand CDS from the wrong end, putting GC3 and GC4 out of frame
+  for about half of minus-strand segments.
+- Soft-masked bases were left out of GC but kept in the denominator.
+- GC3 was 0 instead of NA when it could not be computed.
+
+Changed:
+- `-o` is an output file (stdout by default), not a prefix in `./gff-stats/`.
+- `seq` headers are `>transcript_id gene=gene_id seqid:start-end(strand)`.
+- `stat` has 19 more columns (35 in all): `gene_id`, `longest`, `internal_stops`, GC3s,
+  ENC (Wright; Sun et al.), expected ENC, `transl_table` and counts of 0-, 2-, 3- and
+  4-fold sites. `gc3_sker` is renamed `gc3_skew`.
+
+Added:
+- `--longest`: one isoform per gene, preferring one with no internal stops.
+- `summary`: per-sequence or per-window composition of CDS and genome (replaces
+  `calculate_GC3_per_window.py`).
+- `codons`: codon usage and RSCU tables for the genome, each sequence or each gene.
+- `sites`: the degeneracy class (0-, 2-, 3- or 4-fold) of every coding site as BED.
+- Genetic codes: 24 NCBI tables, chosen per sequence (`--seq-table`), per transcript
+  (`transl_table=` attributes) or overall (`-T`).
+- Trans-spliced genes are joined in `exon_number` order, across strands and sequences.
+- Circular sequences (`Is_circular=true`, `--circular`): CDS crossing the origin.
+- `--edits`: apply RNA edits (`edited_from`/`edited_to` features, as written by poa).
+- gzip/bgzip input, and multi-threaded processing with output in FASTA order.

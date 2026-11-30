@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
 # don't want dependencies
 cargo doc --no-deps --document-private-items

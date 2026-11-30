@@ -4,12 +4,13 @@ version = "0.3.0"
 authors = ["Max Brown <mb39@sanger.ac.uk>"]
 edition = "2021"
 rust-version = "1.88"
-description = "Extract CDS from a GFF3/GTF + FASTA pair and compute codon-position composition statistics (GC, GC1-3, GC4, skews)."
+description = "Coding-sequence statistics from a GFF3/GTF and genome: GC by codon position, codon usage and ENC, 0/2/3/4-fold sites, genetic codes, trans-splicing and RNA editing."
 repository = "https://github.com/tolkit/gff-stats"
 license = "MIT"
 readme = "README.md"
 keywords = ["bioinformatics", "genomics", "gff", "codon", "gc-content"]
 categories = ["science", "command-line-utilities"]
+exclude = ["docs/", "make_docs.bash"]
 
 [dependencies]
 anyhow = "1.0.100"
@@ -20,3 +21,8 @@ rayon = "1.11"
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

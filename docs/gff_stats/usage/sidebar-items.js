@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["GroupBy"],"fn":["add_counts","codon_name","codon_table","codons_by_amino_acid","enc_expected","enc_sun","enc_wright","gc3s","usage_rows","usage_table"],"struct":["CodonOptions","UsageRow"],"type":["Pooled"]};

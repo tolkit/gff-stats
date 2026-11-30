@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LEAF_TYPES"],"enum":["Key","Strand"],"fn":["cds_attrs","coordinate_order","edit_base","edit_letter","gtf_value","is_gene_type","parse","parse_pos","parse_with","ranked","resolve_gene","trim"],"struct":["Annotation","Builder","CdsAttrs","Edit","ParseOptions","ParseReport","RawEdit","Segment","Transcript"],"trait":["Seqs"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["NCBI_TABLES"],"fn":["codon_index","genetic_code","genetic_codes","revcomp","revcomp_into","standard_code"],"static":["BASE","COMPLEMENT"],"struct":["GeneticCode"]};

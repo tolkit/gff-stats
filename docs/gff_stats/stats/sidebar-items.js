@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Degeneracy"],"fn":["push_ratio","push_uint","ratio","skew"],"struct":["CdsStats","Composition"]};

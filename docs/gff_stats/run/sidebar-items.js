@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["fasta_body","fasta_header","finish","multi_header","note_stops","process","push_comp4","select_longest","seq","sequence_groups","stat","stat_header","stat_row"],"struct":["Batch","Codes","Member","Ordered","Row","SeqOptions","StatOptions","Summary","Tally"],"type":["StopHeavy"]};
