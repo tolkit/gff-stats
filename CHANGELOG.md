@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 (Neohouzeaua) - 2026-12-02
+
+- Cargo.lock: update `crossbeam-epoch` (0.9.3 to 0.9.21) and `crossbeam-utils`
+  (0.8.3 to 0.8.23), whose old versions are yanked on crates.io. No change to the code
+  or output. 0.3.0 is on GitHub only; this is the first version on crates.io.
+
 ## 0.3.0 (Astripomoea) - 2026-11-30
 
 A rewrite. The GFF is read once and the FASTA streamed once; per-CDS stats on a 430 Mb
