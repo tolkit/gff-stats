@@ -9,11 +9,12 @@
 //! that covers it.
 
 use crate::dna::{self, GeneticCode};
+use crate::fasta::FastaSource;
 use crate::gff::{Annotation, Strand, Transcript};
 use crate::run::{note_stops, process, select_longest, Batch, Codes, StopHeavy, Summary};
 use crate::stats::push_uint;
 use anyhow::{ensure, Result};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
@@ -330,7 +331,7 @@ pub fn sites<R, W>(
     out: &mut W,
 ) -> Result<(Summary, SiteCounts)>
 where
-    R: BufRead + Send,
+    R: FastaSource,
     W: Write + Send,
 {
     ensure!(

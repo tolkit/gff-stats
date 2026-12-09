@@ -2,9 +2,18 @@
 
 ## 0.3.1 (Neohouzeaua) - 2026-12-02
 
+- FASTA and GFF are read with mmft (0.7) instead of gff-stats' own reader and flate2:
+  plain files are memory-mapped and gzip/BGZF are inflated with libdeflate on several
+  threads (`-t`). On the *Vanessa cardui* genome, `stat` on a BGZF FASTA takes 0.77 s
+  instead of 1.95 s with two threads (0.62 s with four), gzip 1.16 s instead of 1.81 s,
+  plain 0.66 s instead of 0.73 s. Output is byte-identical for every command on plain,
+  gzip and BGZF input.
+- Spaces, tabs and non-ASCII bytes inside FASTA sequence lines are dropped (as samtools
+  does); they used to be kept as sequence characters, shifting coordinates. FASTQ is
+  read too. Building now needs a C compiler (libdeflate).
 - Cargo.lock: update `crossbeam-epoch` (0.9.3 to 0.9.21) and `crossbeam-utils`
-  (0.8.3 to 0.8.23), whose old versions are yanked on crates.io. No change to the code
-  or output. 0.3.0 is on GitHub only; this is the first version on crates.io.
+  (0.8.3 to 0.8.23), whose old versions are yanked on crates.io.
+- 0.3.0 is on GitHub only; this is the first version on crates.io.
 
 ## 0.3.0 (Astripomoea) - 2026-11-30
 

@@ -114,7 +114,8 @@ struct Common {
     /// Output file [default: stdout].
     #[arg(short, long)]
     output: Option<PathBuf>,
-    /// Worker threads. Reading the FASTA is the bottleneck, so more than 2 rarely helps.
+    /// Threads, for processing sequences and for inflating gzip/BGZF input (where up to
+    /// about 4 help).
     #[arg(short = 't', long, default_value_t = 2)]
     threads: usize,
     /// Do not print progress and the summary to stderr.
@@ -223,7 +224,7 @@ impl From<Deg> for Degeneracy {
 fn load(c: &Common) -> Result<gff::Annotation> {
     let t = Instant::now();
     let ann = gff::parse_with(
-        io::open(&c.gff)?,
+        io::open(&c.gff, c.threads)?,
         gff::ParseOptions {
             edits: c.edits,
             circular: c.circular,
@@ -418,7 +419,7 @@ fn real_main() -> Result<()> {
             deg,
         } => {
             let ann = load(&common)?;
-            let fasta = io::open(&common.fasta)?;
+            let fasta = io::open_fasta(&common.fasta, common.threads)?;
             let mut out = io::create(common.output.as_deref())?;
             let opts = StatOptions {
                 spliced: select.spliced,
@@ -439,7 +440,7 @@ fn real_main() -> Result<()> {
             protein,
         } => {
             let ann = load(&common)?;
-            let fasta = io::open(&common.fasta)?;
+            let fasta = io::open_fasta(&common.fasta, common.threads)?;
             let mut out = io::create(common.output.as_deref())?;
             let opts = SeqOptions {
                 spliced: select.spliced,
@@ -460,7 +461,7 @@ fn real_main() -> Result<()> {
             deg,
         } => {
             let ann = load(&common)?;
-            let fasta = io::open(&common.fasta)?;
+            let fasta = io::open_fasta(&common.fasta, common.threads)?;
             let mut out = io::create(common.output.as_deref())?;
             let opts = SummaryOptions {
                 window,
@@ -476,7 +477,7 @@ fn real_main() -> Result<()> {
         }
         Cmd::Codons { common, by } => {
             let ann = load(&common)?;
-            let fasta = io::open(&common.fasta)?;
+            let fasta = io::open_fasta(&common.fasta, common.threads)?;
             let mut out = io::create(common.output.as_deref())?;
             let opts = CodonOptions {
                 by: match by {
@@ -502,7 +503,7 @@ fn real_main() -> Result<()> {
             keep_stops,
         } => {
             let ann = load(&common)?;
-            let fasta = io::open(&common.fasta)?;
+            let fasta = io::open_fasta(&common.fasta, common.threads)?;
             let mut out = io::create(common.output.as_deref())?;
             let mut folds = [fold.is_empty(); 5];
             for f in &fold {

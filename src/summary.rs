@@ -7,11 +7,12 @@
 //! windows, and nothing is dropped.
 
 use crate::dna;
+use crate::fasta::FastaSource;
 use crate::gff::{Annotation, Strand, Transcript};
 use crate::run::{process, select_longest, Batch, Codes, Summary};
 use crate::stats::{push_ratio, push_uint, Composition, Degeneracy};
 use anyhow::{bail, Result};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Options for [`summary`].
@@ -198,7 +199,7 @@ pub fn summary<R, W>(
     out: &mut W,
 ) -> Result<Summary>
 where
-    R: BufRead + Send,
+    R: FastaSource,
     W: Write + Send,
 {
     if opts.window == Some(0) {

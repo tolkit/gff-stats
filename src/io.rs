@@ -1,33 +1,27 @@
-//! Opening inputs (plain or gzip/bgzip, detected from the magic bytes) and outputs.
+//! Opening inputs (plain, gzip or BGZF, detected from the bytes, through mmft)
+//! and outputs.
 
 use anyhow::{Context, Result};
-use flate2::read::MultiGzDecoder;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 const BUF_SIZE: usize = 1 << 20;
 
-/// Open a file for buffered reading; `-` reads standard input. Gzip and bgzip
-/// (multi-member gzip) are decompressed transparently.
-pub fn open(path: &Path) -> Result<Box<dyn BufRead + Send>> {
-    let raw: Box<dyn Read + Send> = if path == Path::new("-") {
-        Box::new(io::stdin())
-    } else {
-        Box::new(File::open(path).with_context(|| format!("cannot open {}", path.display()))?)
-    };
-    let mut r = BufReader::with_capacity(BUF_SIZE, raw);
-    let head = r
-        .fill_buf()
+/// Open a file for buffered reading; `-` reads standard input. Gzip and BGZF are
+/// decompressed transparently, on up to `threads` threads (see
+/// [`mmft::io::input::open`]).
+pub fn open(path: &Path, threads: usize) -> Result<Box<dyn BufRead + Send>> {
+    let (r, _) = mmft::io::input::open(path, threads.max(1))
         .with_context(|| format!("cannot read {}", path.display()))?;
-    if head.starts_with(&[0x1f, 0x8b]) {
-        Ok(Box::new(BufReader::with_capacity(
-            BUF_SIZE,
-            MultiGzDecoder::new(r),
-        )))
-    } else {
-        Ok(Box::new(r))
-    }
+    Ok(Box::new(BufReader::with_capacity(BUF_SIZE, r)))
+}
+
+/// Open a FASTA file (plain, gzip or BGZF; `-` for stdin) for reading records,
+/// inflating BGZF on up to `threads` threads.
+pub fn open_fasta(path: &Path, threads: usize) -> Result<mmft::Reader> {
+    mmft::open_with_threads(path, threads.max(1))
+        .with_context(|| format!("cannot read {}", path.display()))
 }
 
 /// Create a buffered writer: a file, or standard output for `None` / `-`.

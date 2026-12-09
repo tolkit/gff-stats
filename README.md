@@ -16,7 +16,10 @@ sites (GC4), plus GC and AT skews.
   counting polymorphism or divergence at nonsynonymous and synonymous sites.
 
 The GFF is read once and the FASTA is streamed once, so a 430 Mb genome with 23,000
-transcripts takes about half a second. Both inputs may be gzipped or bgzipped.
+transcripts takes under a second. Both inputs may be plain, gzipped or BGZF; they are read
+with [mmft](https://crates.io/crates/mmft), which memory-maps plain files and inflates
+compressed ones on several threads (`-t`): a BGZF genome takes 0.8 s with the default two
+threads and 0.6 s with four.
 
 ## Build
 
@@ -31,7 +34,8 @@ cargo install --path .   # or: cargo build --release; ./target/release/gff-stats
 ## Input
 
 Two files: a GFF3 or GTF annotation (`-g`) and the genome FASTA it was made on (`-f`),
-each plain, gzipped or bgzipped (`-g -` reads the annotation from stdin). The first
+each plain, gzipped or BGZF (`-` reads stdin). The FASTA may also be FASTQ; line breaks,
+spaces and other non-sequence bytes inside sequence lines are dropped. The first
 column of the GFF must match the first word of the FASTA headers. Sequences missing
 from the FASTA are reported, and the run fails if none match. Only `CDS` lines are
 needed, plus the `Parent` chain up to each gene; exons, UTRs and other features are
@@ -64,7 +68,7 @@ Options:
   -g, --gff <GFF>                GFF3 or GTF annotation (plain or gzipped; '-' for stdin)
   -f, --fasta <FASTA>            Reference FASTA (plain, gzipped or bgzipped)
   -o, --output <OUTPUT>          Output file [default: stdout]
-  -t, --threads <THREADS>        Worker threads. Reading the FASTA is the bottleneck, so more than 2 rarely helps [default: 2]
+  -t, --threads <THREADS>        Threads, for processing sequences and for inflating gzip/BGZF input (where up to about 4 help) [default: 2]
   -q, --quiet                    Do not print progress and the summary to stderr
   -T, --table <TABLE>            Genetic code (NCBI translation table): 1 standard, 2 vertebrate mitochondrial, 4 mould/protozoan mitochondrial and Mycoplasma, 5 invertebrate mitochondrial, 9 echinoderm/flatworm mitochondrial, 11 bacterial/archaeal/plastid, ... [default: 1]
       --seq-table <SEQ=N>        Genetic code for one sequence, e.g. MT=5 (repeatable or comma-separated). Takes precedence over transl_table=N attributes on CDS lines, which in turn take precedence over --table

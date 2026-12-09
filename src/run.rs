@@ -6,14 +6,14 @@
 //! deterministic and at most about `threads` sequences are held in memory.
 
 use crate::dna::{self, GeneticCode};
-use crate::fasta;
+use crate::fasta::{self, FastaSource};
 use crate::gff::{Annotation, Seqs, Strand, Transcript};
 use crate::stats::{push_ratio, push_uint, CdsStats, Composition, Degeneracy};
 use crate::usage;
 use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
@@ -171,7 +171,7 @@ pub(crate) fn process<R, W, F>(
     work: F,
 ) -> Result<Summary>
 where
-    R: BufRead + Send,
+    R: FastaSource,
     W: Write + Send,
     F: Fn(&Batch, &mut [Vec<u8>]) + Sync,
 {
@@ -250,66 +250,62 @@ where
         }
     };
 
+    let records = fasta::Records::new(fasta);
     pool.install(|| {
-        fasta::Reader::new(fasta)
-            .enumerate()
-            .par_bridge()
-            .for_each(|(i, rec)| {
-                let chunks = match rec {
-                    Ok(rec) => match ann.seqid_index(&rec.id) {
-                        Some(s) if seen[s as usize].swap(true, Relaxed) => {
-                            duplicates.fetch_add(1, Relaxed);
-                            vec![(i, Vec::new())]
-                        }
-                        Some(s) => match group_of[s as usize] {
-                            usize::MAX => run(&[(i, s, &rec.seq)]),
-                            g => {
-                                let ready = {
-                                    let mut h = held.lock().unwrap();
-                                    let parts = h.entry(g).or_default();
-                                    parts.push((i, s, rec.seq));
-                                    if parts.len() == group_size[g] {
-                                        h.remove(&g)
-                                    } else {
-                                        None
-                                    }
-                                };
-                                match ready {
-                                    Some(mut parts) => {
-                                        parts.sort_unstable_by_key(|p| p.0);
-                                        let refs: Vec<(usize, u32, &[u8])> = parts
-                                            .iter()
-                                            .map(|(i, s, q)| (*i, *s, &q[..]))
-                                            .collect();
-                                        run(&refs)
-                                    }
-                                    None => Vec::new(),
-                                }
-                            }
-                        },
-                        None if all_records => {
-                            let batch = Batch {
-                                members: vec![Member {
-                                    name: &rec.id,
-                                    seqid: None,
-                                    seq: &rec.seq,
-                                    tids: &[],
-                                }],
-                            };
-                            let mut bufs = vec![Vec::new()];
-                            work(&batch, &mut bufs);
-                            vec![(i, bufs.pop().unwrap_or_default())]
-                        }
-                        None => vec![(i, Vec::new())],
-                    },
-                    Err(e) => {
-                        let mut st = state.lock().unwrap();
-                        st.err.get_or_insert(e.context("reading FASTA"));
+        records.enumerate().par_bridge().for_each(|(i, rec)| {
+            let chunks = match rec {
+                Ok(rec) => match ann.seqid_index(&rec.id) {
+                    Some(s) if seen[s as usize].swap(true, Relaxed) => {
+                        duplicates.fetch_add(1, Relaxed);
                         vec![(i, Vec::new())]
                     }
-                };
-                emit(chunks);
-            })
+                    Some(s) => match group_of[s as usize] {
+                        usize::MAX => run(&[(i, s, &rec.seq)]),
+                        g => {
+                            let ready = {
+                                let mut h = held.lock().unwrap();
+                                let parts = h.entry(g).or_default();
+                                parts.push((i, s, rec.seq));
+                                if parts.len() == group_size[g] {
+                                    h.remove(&g)
+                                } else {
+                                    None
+                                }
+                            };
+                            match ready {
+                                Some(mut parts) => {
+                                    parts.sort_unstable_by_key(|p| p.0);
+                                    let refs: Vec<(usize, u32, &[u8])> =
+                                        parts.iter().map(|(i, s, q)| (*i, *s, &q[..])).collect();
+                                    run(&refs)
+                                }
+                                None => Vec::new(),
+                            }
+                        }
+                    },
+                    None if all_records => {
+                        let batch = Batch {
+                            members: vec![Member {
+                                name: &rec.id,
+                                seqid: None,
+                                seq: &rec.seq,
+                                tids: &[],
+                            }],
+                        };
+                        let mut bufs = vec![Vec::new()];
+                        work(&batch, &mut bufs);
+                        vec![(i, bufs.pop().unwrap_or_default())]
+                    }
+                    None => vec![(i, Vec::new())],
+                },
+                Err(e) => {
+                    let mut st = state.lock().unwrap();
+                    st.err.get_or_insert(e.context("reading FASTA"));
+                    vec![(i, Vec::new())]
+                }
+            };
+            emit(chunks);
+        })
     });
     // groups with a sequence missing from the FASTA: process what arrived
     let mut rest: Vec<Held> = held.into_inner().unwrap().into_values().collect();
@@ -610,7 +606,7 @@ fn stat_row(buf: &mut Vec<u8>, r: &Row, s: &CdsStats, deg: Degeneracy) {
 /// Compute per-transcript (or per-CDS) statistics and write them as TSV.
 pub fn stat<R, W>(ann: &Annotation, fasta: R, opts: &StatOptions, out: &mut W) -> Result<Summary>
 where
-    R: BufRead + Send,
+    R: FastaSource,
     W: Write + Send,
 {
     out.write_all(stat_header(opts.degeneracy).as_bytes())?;
@@ -776,7 +772,7 @@ fn fasta_body(buf: &mut Vec<u8>, cds: &[u8], phase: usize, protein: Option<&Gene
 /// Write CDS (or their translations) as FASTA.
 pub fn seq<R, W>(ann: &Annotation, fasta: R, opts: &SeqOptions, out: &mut W) -> Result<Summary>
 where
-    R: BufRead + Send,
+    R: FastaSource,
     W: Write + Send,
 {
     let tally = Tally::default();

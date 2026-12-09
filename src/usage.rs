@@ -19,12 +19,13 @@
 //!   2 + s + 29/(s² + (1 − s)²).
 
 use crate::dna::GeneticCode;
+use crate::fasta::FastaSource;
 use crate::gff::Annotation;
 use crate::run::{process, select_longest, Codes, Summary};
 use crate::stats::{push_ratio, push_uint, CdsStats};
 use anyhow::Result;
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
@@ -236,7 +237,7 @@ pub fn codon_table<R, W>(
     out: &mut W,
 ) -> Result<Summary>
 where
-    R: BufRead + Send,
+    R: FastaSource,
     W: Write + Send,
 {
     out.write_all(b"group\ttransl_table\taa\tcodon\tcount\tper_thousand\tfraction\trscu\n")?;

@@ -15,7 +15,7 @@ exclude = ["docs/", "make_docs.bash"]
 [dependencies]
 anyhow = "1.0.100"
 clap = { version = "4.6", features = ["derive"] }
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+mmft = { version = "0.7.1", default-features = false }
 rayon = "1.11"
 
 [profile.release]
